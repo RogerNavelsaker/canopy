@@ -4,12 +4,12 @@ use rhizome::{
     index::{self, Source, SourceRecord},
     jsonl,
     lock::{FileLock, LockMode},
-    output::Envelope,
+    output::{Envelope, ExitCode, OutputMode},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -17,8 +17,12 @@ use std::{
 #[derive(Parser)]
 #[command(name = "cn", about = "Git-native prompt composition CLI")]
 struct Cli {
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "format")]
+    robot: bool,
+    #[arg(long, global = true, conflicts_with = "format")]
     json: bool,
+    #[arg(long, global = true, value_parser = ["human", "json", "robot", "toon"])]
+    format: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -392,30 +396,47 @@ fn render_prompt(
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let json = cli.json;
+    let mode = if cli.robot {
+        OutputMode::Robot
+    } else if cli.json {
+        OutputMode::Json
+    } else {
+        let mut args = Vec::new();
+        if let Some(format) = &cli.format {
+            args.extend(["--format", format]);
+        }
+        OutputMode::resolve(args, std::io::stdout().is_terminal()).unwrap_or(OutputMode::Human)
+    };
     let result = async {
         let store = Store::new()?;
         run(cli.command, &store).await
     }
     .await;
-    match (json, result) {
-        (true, Ok(data)) => println!("{}", Envelope::success(data).to_json().unwrap()),
-        (true, Err(error)) => {
+    match (mode, result) {
+        (OutputMode::Json | OutputMode::Robot, Ok(data)) => {
+            println!("{}", Envelope::success(data).to_json().unwrap())
+        }
+        (OutputMode::Json | OutputMode::Robot, Err(error)) => {
             eprintln!(
                 "{}",
                 Envelope::<serde_json::Value>::failure("error", format!("{error:#}"))
                     .to_json()
                     .unwrap()
             );
-            std::process::exit(1);
+            std::process::exit(ExitCode::General as i32);
         }
-        (false, Ok(data)) => match data {
+        (OutputMode::Human, Ok(data)) => match data {
             serde_json::Value::String(text) => println!("{text}"),
             other => println!("{}", serde_json::to_string_pretty(&other).unwrap()),
         },
-        (false, Err(error)) => {
+        (OutputMode::Human, Err(error)) => {
             eprintln!("error: {error:#}");
-            std::process::exit(1);
+            std::process::exit(ExitCode::General as i32);
+        }
+        (OutputMode::Toon, Ok(data)) => println!("{}", serde_json::to_string_pretty(&data).unwrap()),
+        (OutputMode::Toon, Err(error)) => {
+            eprintln!("error: {error:#}");
+            std::process::exit(ExitCode::General as i32);
         }
     }
 }
