@@ -5,6 +5,7 @@ use rhizome::{
     jsonl,
     lock::{FileLock, LockMode},
     output::{Envelope, ExitCode, OutputMode},
+    ui::{self, DiagnosticLevel, Style},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -130,8 +131,11 @@ struct Store {
 
 impl Store {
     fn new() -> anyhow::Result<Self> {
+        let cwd = std::env::current_dir()?;
         Ok(Self {
-            root: std::env::current_dir()?.join(".canopy"),
+            root: rhizome::find_store_root(&cwd, ".canopy")
+                .unwrap_or(cwd)
+                .join(".canopy"),
         })
     }
 
@@ -189,11 +193,12 @@ impl Store {
         let source = self.root.join("index-source.jsonl");
         jsonl::atomic_write_jsonl(&source, &records)?;
         let db_path = self.root.join("index.db");
-        let db = index::rebuild(
+        let (db, _) = index::rebuild_if_changed_with_schema_version(
             &db_path,
             &[Source {
                 path: source.clone(),
             }],
+            1,
         )
         .await?;
         let conn = db.connect()?;
@@ -414,15 +419,10 @@ async fn main() {
     .await;
     match (mode, result) {
         (OutputMode::Json | OutputMode::Robot, Ok(data)) => {
-            println!("{}", Envelope::success(data).to_json().unwrap())
+            println!("{}", ui::json_success(data).unwrap())
         }
         (OutputMode::Json | OutputMode::Robot, Err(error)) => {
-            eprintln!(
-                "{}",
-                Envelope::<serde_json::Value>::failure("error", format!("{error:#}"))
-                    .to_json()
-                    .unwrap()
-            );
+            eprintln!("{}", ui::json_error("error", format!("{error:#}")).unwrap());
             std::process::exit(ExitCode::General as i32);
         }
         (OutputMode::Human, Ok(data)) => match data {
@@ -430,14 +430,28 @@ async fn main() {
             other => println!("{}", serde_json::to_string_pretty(&other).unwrap()),
         },
         (OutputMode::Human, Err(error)) => {
-            eprintln!("error: {error:#}");
+            eprintln!(
+                "{}",
+                ui::diagnostic(
+                    DiagnosticLevel::Error,
+                    &format!("{error:#}"),
+                    Style::for_stdout()
+                )
+            );
             std::process::exit(ExitCode::General as i32);
         }
         (OutputMode::Toon, Ok(data)) => {
             println!("{}", Envelope::success(data).to_toon().unwrap())
         }
         (OutputMode::Toon, Err(error)) => {
-            eprintln!("error: {error:#}");
+            eprintln!(
+                "{}",
+                ui::diagnostic(
+                    DiagnosticLevel::Error,
+                    &format!("{error:#}"),
+                    Style::for_stdout()
+                )
+            );
             std::process::exit(ExitCode::General as i32);
         }
     }
