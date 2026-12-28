@@ -52,10 +52,14 @@ fn init_create_list_show_render_pin_and_rebuild_index() {
     let initialized = sandbox.json(&["--json", "init"]);
     assert_eq!(initialized["ok"], true);
     assert!(sandbox.0.join(".canopy/prompts.jsonl").exists());
+    assert_eq!(
+        fs::read_to_string(sandbox.0.join(".canopy/.gitignore")).unwrap(),
+        "*.lock\n"
+    );
     assert!(
-        fs::read_to_string(sandbox.0.join(".gitignore"))
+        fs::read_to_string(sandbox.0.join(".gitattributes"))
             .unwrap()
-            .contains(".canopy/index.db*")
+            .contains(".canopy/prompts.jsonl merge=union")
     );
 
     sandbox.json(&["create", "base", "--body", "Base"]);
@@ -73,7 +77,7 @@ fn init_create_list_show_render_pin_and_rebuild_index() {
     let listed = sandbox.json(&["list", "--json"]);
     assert_eq!(listed["data"].as_array().unwrap().len(), 3);
     let shown = sandbox.json(&["--json", "show", "review"]);
-    assert_eq!(shown["data"]["body"], "Updated");
+    assert_eq!(shown["data"]["sections"][0]["body"], "Updated");
     assert_eq!(sandbox.run(&["render", "review"]).stdout, b"Updated\n");
     let rendered = sandbox.run(&["--json", "render", "review@1"]);
     assert_eq!(
@@ -90,5 +94,30 @@ fn init_create_list_show_render_pin_and_rebuild_index() {
     fs::remove_file(sandbox.0.join(".canopy/index.db")).unwrap();
     let rebuilt = sandbox.json(&["--json", "list"]);
     assert_eq!(rebuilt["data"].as_array().unwrap().len(), 3);
+    assert!(sandbox.0.join(".canopy/index.db").exists());
+}
+
+#[test]
+fn ingests_upstream_prompt_records_and_preserves_schema_fields() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.0.join(".canopy")).unwrap();
+    fs::write(
+        sandbox.0.join(".canopy/config.yaml"),
+        "project: canopy\nversion: 1\nemitDir: agents\n",
+    )
+    .unwrap();
+    fs::write(sandbox.0.join(".canopy/schemas.jsonl"), "{\"id\":\"schema-8f2b\",\"name\":\"agent-schema\",\"requiredSections\":[\"constraints\"],\"createdAt\":\"2026-02-23T23:29:28.148Z\",\"updatedAt\":\"2026-02-23T23:29:28.148Z\"}\n").unwrap();
+    fs::write(sandbox.0.join(".canopy/prompts.jsonl"), "{\"id\":\"canopy-852c\",\"name\":\"review-agent\",\"version\":1,\"sections\":[{\"name\":\"role\",\"body\":\"Review carefully.\"}],\"status\":\"active\",\"createdAt\":\"2026-02-23T23:29:02.385Z\",\"updatedAt\":\"2026-02-23T23:29:02.385Z\",\"extends\":\"code-review\",\"tags\":[\"review\"],\"frontmatter\":{\"model\":\"x\"}}\n{\"id\":\"canopy-20e6\",\"name\":\"code-review\",\"version\":1,\"sections\":[{\"name\":\"body\",\"body\":\"Base rules\"}],\"status\":\"active\",\"createdAt\":\"2026-02-23T23:28:21.496Z\",\"updatedAt\":\"2026-02-23T23:28:21.496Z\"}\n").unwrap();
+    let listed = sandbox.json(&["--json", "list"]);
+    assert_eq!(listed["data"][0]["id"], "canopy-20e6");
+    let rendered = sandbox.run(&["render", "review-agent"]);
+    assert!(rendered.status.success());
+    assert_eq!(
+        String::from_utf8(rendered.stdout).unwrap(),
+        "Base rules\nReview carefully.\n"
+    );
+    let shown = sandbox.json(&["show", "review-agent"]);
+    assert_eq!(shown["tags"][0], "review");
+    assert_eq!(shown["frontmatter"]["model"], "x");
     assert!(sandbox.0.join(".canopy/index.db").exists());
 }
