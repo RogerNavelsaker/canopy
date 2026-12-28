@@ -11,7 +11,7 @@ use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Parser)]
@@ -48,13 +48,76 @@ enum Command {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Prompt {
+    #[serde(default)]
+    id: String,
     name: String,
     version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    extends: Option<String>,
-    body: String,
+    description: Option<String>,
     #[serde(default)]
-    pinned: bool,
+    sections: Vec<Section>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extends: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mixins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    emit_as: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    emit_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pinned: Option<u64>,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    #[serde(rename = "createdAt")]
+    created_at: String,
+    #[serde(default)]
+    #[serde(rename = "updatedAt")]
+    updated_at: String,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Section {
+    name: String,
+    body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    required: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Schema {
+    id: String,
+    name: String,
+    #[serde(rename = "requiredSections")]
+    required_sections: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "optionalSections"
+    )]
+    optional_sections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rules: Vec<serde_json::Value>,
+    #[serde(rename = "createdAt")]
+    created_at: String,
+    #[serde(rename = "updatedAt")]
+    updated_at: String,
+}
+
+impl Prompt {
+    fn body(&self) -> String {
+        self.sections
+            .iter()
+            .map(|section| section.body.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 struct Store {
@@ -70,6 +133,10 @@ impl Store {
 
     fn prompts_path(&self) -> PathBuf {
         self.root.join("prompts.jsonl")
+    }
+
+    fn schemas_path(&self) -> PathBuf {
+        self.root.join("schemas.jsonl")
     }
 
     fn load(&self) -> anyhow::Result<Vec<Prompt>> {
@@ -139,23 +206,29 @@ impl Store {
 fn init(store: &Store) -> anyhow::Result<serde_json::Value> {
     fs::create_dir_all(&store.root)?;
     let path = store.prompts_path();
-    if !path.exists() {
-        jsonl::atomic_write_jsonl::<Prompt>(&path, &[])?;
+    if path.exists() {
+        bail!(".canopy/ already exists");
     }
-    let gitignore = Path::new(".gitignore");
-    let existing = fs::read_to_string(gitignore).unwrap_or_default();
-    if !existing
-        .lines()
-        .any(|line| line.trim() == ".canopy/index.db*")
-    {
+    jsonl::atomic_write_jsonl::<Prompt>(&path, &[])?;
+    jsonl::atomic_write_jsonl::<Schema>(&store.schemas_path(), &[])?;
+    fs::write(
+        store.root.join("config.yaml"),
+        "project: canopy\nversion: 1\ntargets:\n  default:\n    dir: agents\n    default: true\n",
+    )?;
+    fs::write(store.root.join(".gitignore"), "*.lock\n")?;
+    let attributes = Path::new(".gitattributes");
+    let existing = fs::read_to_string(attributes).unwrap_or_default();
+    if !existing.contains(".canopy/prompts.jsonl") {
         let mut next = existing;
         if !next.is_empty() && !next.ends_with('\n') {
             next.push('\n');
         }
-        next.push_str(".canopy/index.db*\n");
-        fs::write(gitignore, next)?;
+        next.push_str(".canopy/prompts.jsonl merge=union\n.canopy/schemas.jsonl merge=union\n");
+        fs::write(attributes, next)?;
     }
-    Ok(serde_json::json!({"directory": ".canopy", "prompts": ".canopy/prompts.jsonl"}))
+    Ok(
+        serde_json::json!({"directory": ".canopy", "prompts": ".canopy/prompts.jsonl", "schemas": ".canopy/schemas.jsonl"}),
+    )
 }
 
 fn input_body(body: Option<String>) -> anyhow::Result<String> {
@@ -175,6 +248,10 @@ fn input_body(body: Option<String>) -> anyhow::Result<String> {
             Ok(input)
         }
     }
+}
+
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Value> {
@@ -198,12 +275,32 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
                 .max()
                 .unwrap_or(0)
                 + 1;
+            let created_at = now();
+            let id = format!(
+                "canopy-{:04x}",
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u16
+            );
             let prompt = Prompt {
+                id,
                 name,
                 version,
+                description: None,
+                sections: vec![Section {
+                    name: "body".into(),
+                    body,
+                    required: None,
+                }],
                 extends,
-                body,
-                pinned: false,
+                mixins: Vec::new(),
+                tags: Vec::new(),
+                schema: None,
+                emit_as: None,
+                emit_dir: None,
+                pinned: None,
+                status: "active".into(),
+                created_at: created_at.clone(),
+                updated_at: created_at,
+                extra: std::collections::BTreeMap::new(),
             };
             prompts.push(prompt.clone());
             store.save(&prompts)?;
@@ -235,7 +332,7 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
             }
             for prompt in &mut prompts {
                 if prompt.name == name {
-                    prompt.pinned = prompt.version == version;
+                    prompt.pinned = (prompt.version == version).then_some(version);
                 }
             }
             store.save(&prompts)?;
@@ -257,7 +354,7 @@ fn select_prompt<'a>(prompts: &'a [Prompt], name: &str) -> anyhow::Result<&'a Pr
     prompts
         .iter()
         .filter(|prompt| prompt.name == base && requested.is_none_or(|v| prompt.version == v))
-        .max_by_key(|prompt| (prompt.pinned, prompt.version))
+        .max_by_key(|prompt| (prompt.pinned.is_some(), prompt.version))
         .with_context(|| format!("prompt `{name}` not found"))
 }
 
@@ -265,7 +362,7 @@ fn latest_prompt<'a>(prompts: &'a [Prompt], name: &str) -> anyhow::Result<&'a Pr
     prompts
         .iter()
         .filter(|prompt| prompt.name == name)
-        .max_by_key(|prompt| (prompt.pinned, prompt.version))
+        .max_by_key(|prompt| (prompt.pinned.is_some(), prompt.version))
         .with_context(|| format!("parent prompt `{name}` not found"))
 }
 
@@ -287,7 +384,7 @@ fn render_prompt(
     if !body.is_empty() && !body.ends_with('\n') {
         body.push('\n');
     }
-    body.push_str(&prompt.body);
+    body.push_str(&prompt.body());
     stack.pop();
     Ok(body)
 }
