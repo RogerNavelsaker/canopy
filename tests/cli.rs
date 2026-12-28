@@ -124,3 +124,18 @@ fn ingests_upstream_prompt_records_and_preserves_schema_fields() {
     assert_eq!(shown["data"]["frontmatter"]["model"], "x");
     assert!(sandbox.0.join(".canopy/index.db").exists());
 }
+
+#[test]
+fn toon_format_serializes_success_envelope() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["--format", "toon", "init"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("ok: true"), "{stdout}");
+    assert!(stdout.contains("data:"), "{stdout}");
+    assert!(!stdout.starts_with('{'), "{stdout}");
+}
