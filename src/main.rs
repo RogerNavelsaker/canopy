@@ -433,7 +433,9 @@ async fn main() {
             eprintln!("error: {error:#}");
             std::process::exit(ExitCode::General as i32);
         }
-        (OutputMode::Toon, Ok(data)) => println!("{}", serde_json::to_string_pretty(&data).unwrap()),
+        (OutputMode::Toon, Ok(data)) => {
+            println!("{}", Envelope::success(data).to_toon().unwrap())
+        }
         (OutputMode::Toon, Err(error)) => {
             eprintln!("error: {error:#}");
             std::process::exit(ExitCode::General as i32);
