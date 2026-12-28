@@ -2,4 +2,6 @@
 *.db
 *.db-wal
 *.db-shm
+.canopy/index.db*
+.canopy/write.lock
 .DS_Store
