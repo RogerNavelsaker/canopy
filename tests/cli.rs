@@ -22,7 +22,7 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_cn"))
+        Command::new(env!("CARGO_BIN_EXE_canopy"))
             .args(args)
             .current_dir(&self.0)
             .output()
@@ -138,4 +138,35 @@ fn toon_format_serializes_success_envelope() {
     assert!(stdout.contains("ok: true"), "{stdout}");
     assert!(stdout.contains("data:"), "{stdout}");
     assert!(!stdout.starts_with('{'), "{stdout}");
+}
+
+#[test]
+fn canopy_name_doctor_and_completions_are_available() {
+    let sandbox = Sandbox::new();
+    let help = sandbox.run(&["--help"]);
+    assert!(help.status.success());
+    assert!(
+        String::from_utf8(help.stdout)
+            .unwrap()
+            .contains("Usage: canopy")
+    );
+
+    sandbox.json(&["init"]);
+    sandbox.json(&["list"]);
+    let doctor = sandbox.json(&["--json", "doctor"]);
+    assert_eq!(doctor["data"]["store_root_exists"], true);
+    assert_eq!(doctor["data"]["lock_writable"], true);
+    assert_eq!(doctor["data"]["index_fresh"], true);
+    assert_eq!(doctor["data"]["schema_version"], 1);
+
+    let completions = sandbox.run(&["completions", "bash"]);
+    assert!(
+        completions.status.success(),
+        "{}",
+        String::from_utf8_lossy(&completions.stderr)
+    );
+    let output = String::from_utf8(completions.stdout).unwrap();
+    assert!(output.contains("canopy"));
+    assert!(output.contains("doctor"));
+    assert!(output.contains("completions"));
 }

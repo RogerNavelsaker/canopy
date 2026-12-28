@@ -1,6 +1,8 @@
 use anyhow::{Context, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use rhizome::{
+    completions::CompletionShell,
+    doctor,
     index::{self, Source, SourceRecord},
     jsonl,
     lock::{FileLock, LockMode},
@@ -16,7 +18,7 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(name = "cn", about = "Git-native prompt composition CLI")]
+#[command(name = "canopy", about = "Git-native prompt composition CLI")]
 struct Cli {
     #[arg(long, global = true, conflicts_with = "format")]
     robot: bool,
@@ -49,6 +51,33 @@ enum Command {
         name: String,
         version: u64,
     },
+    Doctor,
+    Completions {
+        #[arg(value_enum)]
+        shell: ShellArg,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ShellArg {
+    Bash,
+    Zsh,
+    Fish,
+    Nushell,
+    #[value(name = "powershell")]
+    PowerShell,
+}
+
+impl From<ShellArg> for CompletionShell {
+    fn from(shell: ShellArg) -> Self {
+        match shell {
+            ShellArg::Bash => Self::Bash,
+            ShellArg::Zsh => Self::Zsh,
+            ShellArg::Fish => Self::Fish,
+            ShellArg::Nushell => Self::Nushell,
+            ShellArg::PowerShell => Self::PowerShell,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -178,7 +207,7 @@ impl Store {
         let _lock = self.lock()?;
         let path = self.prompts_path();
         if !path.exists() {
-            bail!("canopy is not initialized; run `cn init` first");
+            bail!("canopy is not initialized; run `canopy init` first");
         }
         let records = self
             .load()?
@@ -346,6 +375,29 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
             }
             store.save(&prompts)?;
             Ok(serde_json::to_value(select_prompt(&prompts, &name)?)?)
+        }
+        Command::Doctor => {
+            let source = store.prompts_path();
+            let report = doctor::doctor(
+                &store.root,
+                store.root.join("write.lock"),
+                store.root.join("index.db"),
+                &[Source { path: source }],
+                1,
+            )
+            .await?;
+            Ok(serde_json::json!({
+                "store_root_exists": report.store_root_exists,
+                "lock_writable": report.lock_writable,
+                "index_fresh": report.index_fresh,
+                "schema_version": report.schema_version,
+            }))
+        }
+        Command::Completions { shell } => {
+            let mut command = Cli::command();
+            let mut output = Vec::new();
+            rhizome::completions::generate_completions(&mut command, shell.into(), &mut output);
+            Ok(serde_json::Value::String(String::from_utf8(output)?))
         }
     }
 }
