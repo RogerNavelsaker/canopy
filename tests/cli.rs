@@ -49,7 +49,7 @@ impl Drop for Sandbox {
 #[test]
 fn init_create_list_show_render_pin_and_rebuild_index() {
     let sandbox = Sandbox::new();
-    let initialized = sandbox.json(&["--json", "init"]);
+    let initialized = sandbox.json(&["--format", "json", "init"]);
     assert_eq!(initialized["ok"], true);
     assert!(sandbox.0.join(".canopy/prompts.jsonl").exists());
     assert_eq!(
@@ -64,7 +64,7 @@ fn init_create_list_show_render_pin_and_rebuild_index() {
 
     sandbox.json(&["create", "base", "--body", "Base"]);
     sandbox.json(&[
-        "--json",
+        "--format", "json",
         "create",
         "review",
         "--extends",
@@ -74,28 +74,28 @@ fn init_create_list_show_render_pin_and_rebuild_index() {
     ]);
     sandbox.json(&["update", "review", "--body", "Updated"]);
 
-    let listed = sandbox.json(&["list", "--json"]);
+    let listed = sandbox.json(&["list", "--format", "json"]);
     assert_eq!(listed["data"].as_array().unwrap().len(), 3);
-    let shown = sandbox.json(&["--json", "show", "review"]);
+    let shown = sandbox.json(&["--format", "json", "show", "review"]);
     assert_eq!(shown["data"]["sections"][0]["body"], "Updated");
     assert_eq!(
         serde_json::from_slice::<Value>(&sandbox.run(&["render", "review"]).stdout).unwrap()["data"],
         "Updated"
     );
-    let rendered = sandbox.run(&["--json", "render", "review@1"]);
+    let rendered = sandbox.run(&["--format", "json", "render", "review@1"]);
     assert_eq!(
         serde_json::from_slice::<Value>(&rendered.stdout).unwrap()["data"],
         "Review"
     );
 
-    sandbox.json(&["--json", "pin", "review", "1"]);
+    sandbox.json(&["--format", "json", "pin", "review", "1"]);
     assert_eq!(
-        sandbox.json(&["--json", "show", "review"])["data"]["version"],
+        sandbox.json(&["--format", "json", "show", "review"])["data"]["version"],
         3
     );
 
     fs::remove_file(sandbox.0.join(".canopy/index.db")).unwrap();
-    let rebuilt = sandbox.json(&["--json", "list"]);
+    let rebuilt = sandbox.json(&["--format", "json", "list"]);
     assert_eq!(rebuilt["data"].as_array().unwrap().len(), 4);
     assert!(sandbox.0.join(".canopy/index.db").exists());
 }
@@ -111,9 +111,9 @@ fn ingests_upstream_prompt_records_and_preserves_schema_fields() {
     .unwrap();
     fs::write(sandbox.0.join(".canopy/schemas.jsonl"), "{\"id\":\"schema-8f2b\",\"name\":\"agent-schema\",\"requiredSections\":[\"constraints\"],\"createdAt\":\"2026-02-23T23:29:28.148Z\",\"updatedAt\":\"2026-02-23T23:29:28.148Z\"}\n").unwrap();
     fs::write(sandbox.0.join(".canopy/prompts.jsonl"), "{\"id\":\"canopy-852c\",\"name\":\"review-agent\",\"version\":1,\"sections\":[{\"name\":\"role\",\"body\":\"Review carefully.\"}],\"status\":\"active\",\"createdAt\":\"2026-02-23T23:29:02.385Z\",\"updatedAt\":\"2026-02-23T23:29:02.385Z\",\"extends\":\"code-review\",\"tags\":[\"review\"],\"frontmatter\":{\"model\":\"x\"}}\n{\"id\":\"canopy-20e6\",\"name\":\"code-review\",\"version\":1,\"sections\":[{\"name\":\"body\",\"body\":\"Base rules\"}],\"status\":\"active\",\"createdAt\":\"2026-02-23T23:28:21.496Z\",\"updatedAt\":\"2026-02-23T23:28:21.496Z\"}\n").unwrap();
-    let listed = sandbox.json(&["--json", "list"]);
+    let listed = sandbox.json(&["--format", "json", "list"]);
     assert_eq!(listed["data"][0]["id"], "canopy-20e6");
-    let rendered = sandbox.run(&["--format", "human", "render", "review-agent"]);
+    let rendered = sandbox.run(&["--format", "table", "render", "review-agent"]);
     assert!(rendered.status.success());
     assert_eq!(
         String::from_utf8(rendered.stdout).unwrap(),
@@ -153,7 +153,7 @@ fn canopy_name_doctor_and_completions_are_available() {
 
     sandbox.json(&["init"]);
     sandbox.json(&["list"]);
-    let doctor = sandbox.json(&["--json", "doctor"]);
+    let doctor = sandbox.json(&["--format", "json", "doctor"]);
     assert_eq!(doctor["data"]["store_root_exists"], true);
     assert_eq!(doctor["data"]["lock_writable"], true);
     assert_eq!(doctor["data"]["index_fresh"], true);
@@ -179,7 +179,7 @@ fn versions_merge_and_emit_with_structured_errors() {
     let second = sandbox.json(&["update", "agent", "--body", "second"]);
     assert_eq!(first["data"]["id"], second["data"]["id"]);
     assert_eq!(second["data"]["version"], 2);
-    let duplicate = sandbox.run(&["--json", "create", "agent", "--body", "duplicate"]);
+    let duplicate = sandbox.run(&["--format", "json", "create", "agent", "--body", "duplicate"]);
     assert!(!duplicate.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&duplicate.stdout).unwrap()["ok"],
@@ -221,7 +221,7 @@ fn merges_named_sections_and_reads_emit_aliases() {
 fn shared_output_flags_work_before_and_after_subcommands() {
     let sandbox = Sandbox::new();
     sandbox.json(&["init"]);
-    let out = sandbox.run(&["list", "--format", "human", "--json"]);
+    let out = sandbox.run(&["list", "--format", "table", "--robot"]);
     assert!(out.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout).unwrap()["ok"],
