@@ -1,31 +1,27 @@
 use anyhow::{Context, bail};
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use rhizome::{
     completions::CompletionShell,
     doctor,
     index::{self, Source, SourceRecord},
     jsonl,
     lock::{FileLock, LockMode},
-    output::{Envelope, ExitCode, OutputMode},
+    output::{Envelope, ExitCode, OutputArgs, OutputMode},
     ui::{self, DiagnosticLevel, Style},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, IsTerminal, Read},
+    io::{self, Read},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Parser)]
-#[command(name = "canopy", about = "Git-native prompt composition CLI")]
+#[command(name = "canopy", version, about = "Git-native prompt composition CLI")]
 struct Cli {
-    #[arg(long, global = true, conflicts_with = "format")]
-    robot: bool,
-    #[arg(long, global = true, conflicts_with = "format")]
-    json: bool,
-    #[arg(long, global = true, value_parser = ["human", "json", "robot", "toon"])]
-    format: Option<String>,
+    #[command(flatten)]
+    output: OutputArgs,
     #[command(subcommand)]
     command: Command,
 }
@@ -40,7 +36,52 @@ enum Command {
         #[arg(long)]
         body: Option<String>,
     },
-    List,
+    List {
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        extends: Option<String>,
+    },
+    Update {
+        name: String,
+        #[arg(long)]
+        body: Option<String>,
+    },
+    Unpin {
+        name: String,
+    },
+    Archive {
+        name: String,
+    },
+    History {
+        name: String,
+    },
+    Diff {
+        name: String,
+        from: u64,
+        to: u64,
+    },
+    Tree {
+        name: String,
+    },
+    Validate {
+        name: String,
+    },
+    Emit {
+        name: String,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    Import {
+        path: PathBuf,
+    },
+    Schema {
+        #[command(subcommand)]
+        command: SchemaCommand,
+    },
+    Stats,
     Show {
         name: String,
     },
@@ -55,6 +96,21 @@ enum Command {
     Completions {
         #[arg(value_enum)]
         shell: ShellArg,
+    },
+}
+
+#[derive(Subcommand)]
+enum SchemaCommand {
+    Create {
+        name: String,
+        #[arg(long = "required-section")]
+        required_sections: Vec<String>,
+        #[arg(long = "optional-section")]
+        optional_sections: Vec<String>,
+    },
+    List,
+    Show {
+        name: String,
     },
 }
 
@@ -99,11 +155,24 @@ struct Prompt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     schema: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "emitAs", alias = "emit_as")]
     emit_as: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "emitDir", alias = "emit_dir")]
     emit_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pinned: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frontmatter: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mulch: Option<serde_json::Value>,
+    #[serde(
+        default,
+        rename = "extendsMulch",
+        alias = "extends_mulch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    extends_mulch: Option<serde_json::Value>,
     #[serde(default)]
     status: String,
     #[serde(default)]
@@ -142,16 +211,6 @@ struct Schema {
     created_at: String,
     #[serde(rename = "updatedAt")]
     updated_at: String,
-}
-
-impl Prompt {
-    fn body(&self) -> String {
-        self.sections
-            .iter()
-            .map(|section| section.body.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
 }
 
 struct Store {
@@ -306,6 +365,14 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
             if let Some(parent) = &extends {
                 latest_prompt(&prompts, parent)?;
             }
+            if prompts
+                .iter()
+                .filter(|p| p.name == name)
+                .max_by_key(|p| p.version)
+                .is_some_and(|p| p.status != "archived")
+            {
+                bail!("prompt `{name}` already exists; use update");
+            }
             let version = prompts
                 .iter()
                 .filter(|prompt| prompt.name == name)
@@ -314,10 +381,18 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
                 .unwrap_or(0)
                 + 1;
             let created_at = now();
-            let id = format!(
-                "canopy-{:04x}",
-                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u16
-            );
+            let id = if let Some(previous) = prompts
+                .iter()
+                .filter(|p| p.name == name)
+                .max_by_key(|p| p.version)
+            {
+                previous.id.clone()
+            } else {
+                format!(
+                    "canopy-{:x}",
+                    SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+                )
+            };
             let prompt = Prompt {
                 id,
                 name,
@@ -335,6 +410,9 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
                 emit_as: None,
                 emit_dir: None,
                 pinned: None,
+                frontmatter: None,
+                mulch: None,
+                extends_mulch: None,
                 status: "active".into(),
                 created_at: created_at.clone(),
                 updated_at: created_at,
@@ -344,8 +422,19 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
             store.save(&prompts)?;
             Ok(serde_json::to_value(prompt)?)
         }
-        Command::List => {
+        Command::List {
+            tag,
+            status,
+            extends,
+        } => {
             let mut prompts = store.indexed().await?;
+            prompts.retain(|p| {
+                tag.as_ref().is_none_or(|t| p.tags.contains(t))
+                    && status.as_ref().is_none_or(|s| &p.status == s)
+                    && extends
+                        .as_ref()
+                        .is_none_or(|e| p.extends.as_ref() == Some(e))
+            });
             prompts.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
             Ok(serde_json::to_value(prompts)?)
         }
@@ -362,19 +451,212 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
         Command::Pin { name, version } => {
             let _lock = store.lock()?;
             let mut prompts = store.load()?;
-            let selected = prompts
+            let mut selected = prompts
                 .iter()
-                .any(|prompt| prompt.name == name && prompt.version == version);
-            if !selected {
-                bail!("prompt `{name}` version {version} not found");
+                .find(|p| p.name == name && p.version == version)
+                .cloned()
+                .with_context(|| format!("prompt `{name}` version {version} not found"))?;
+            let latest = prompts
+                .iter()
+                .filter(|p| p.name == name)
+                .max_by_key(|p| p.version)
+                .unwrap();
+            selected.id = latest.id.clone();
+            selected.version = latest.version + 1;
+            selected.pinned = Some(version);
+            selected.updated_at = now();
+            prompts.push(selected.clone());
+            store.save(&prompts)?;
+            Ok(serde_json::to_value(selected)?)
+        }
+        Command::Update { name, body } => {
+            let body = input_body(body)?;
+            let _lock = store.lock()?;
+            let mut prompts = store.load()?;
+            let mut prompt = latest_prompt(&prompts, &name)?.clone();
+            prompt.version += 1;
+            prompt.updated_at = now();
+            prompt.pinned = None;
+            merge_section(
+                &mut prompt.sections,
+                Section {
+                    name: "body".into(),
+                    body,
+                    required: None,
+                },
+            );
+            prompts.push(prompt.clone());
+            store.save(&prompts)?;
+            Ok(serde_json::to_value(prompt)?)
+        }
+        command @ (Command::Unpin { .. } | Command::Archive { .. }) => {
+            let (name, archive) = match command {
+                Command::Unpin { name } => (name, false),
+                Command::Archive { name } => (name, true),
+                _ => unreachable!(),
+            };
+            let _lock = store.lock()?;
+            let mut prompts = store.load()?;
+            let mut prompt = latest_prompt(&prompts, &name)?.clone();
+            prompt.version += 1;
+            prompt.updated_at = now();
+            if archive {
+                prompt.status = "archived".into();
+            } else {
+                prompt.pinned = None;
             }
-            for prompt in &mut prompts {
-                if prompt.name == name {
-                    prompt.pinned = (prompt.version == version).then_some(version);
+            prompts.push(prompt.clone());
+            store.save(&prompts)?;
+            Ok(serde_json::to_value(prompt)?)
+        }
+        Command::History { name } => {
+            let mut prompts: Vec<_> = store
+                .indexed()
+                .await?
+                .into_iter()
+                .filter(|p| p.name == name)
+                .collect();
+            prompts.sort_by_key(|p| p.version);
+            Ok(serde_json::to_value(prompts)?)
+        }
+        Command::Diff { name, from, to } => {
+            let prompts = store.indexed().await?;
+            let a = select_prompt(&prompts, &format!("{name}@{from}"))?;
+            let b = select_prompt(&prompts, &format!("{name}@{to}"))?;
+            let a = serde_json::to_value(a)?;
+            let b = serde_json::to_value(b)?;
+            let left = a.as_object().unwrap();
+            let right = b.as_object().unwrap();
+            let keys: std::collections::BTreeSet<_> = left.keys().chain(right.keys()).collect();
+            let changes: serde_json::Map<String, serde_json::Value> = keys
+                .into_iter()
+                .filter_map(|key| {
+                    let before = left.get(key);
+                    let after = right.get(key);
+                    (before != after).then(|| {
+                        (
+                            key.clone(),
+                            serde_json::json!({"before": before, "after": after}),
+                        )
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({"name": name, "from": from, "to": to, "changes": changes}))
+        }
+        Command::Tree { name } => {
+            let prompts = store.indexed().await?;
+            let prompt = select_prompt(&prompts, &name)?;
+            prompt_tree(&prompts, prompt, &mut Vec::new())
+        }
+        Command::Validate { name } => {
+            let prompts = store.indexed().await?;
+            let prompt = select_prompt(&prompts, &name)?;
+            let sections = resolve_sections(&prompts, prompt, &mut Vec::new())?;
+            if let Some(schema_name) = &prompt.schema {
+                let schemas = load_schemas(store)?;
+                let schema = schemas
+                    .iter()
+                    .find(|s| &s.name == schema_name)
+                    .with_context(|| format!("schema `{schema_name}` not found"))?;
+                for name in &schema.required_sections {
+                    if !sections.iter().any(|s| &s.name == name) {
+                        bail!("missing required section `{name}`");
+                    }
                 }
             }
+            Ok(serde_json::json!({"name": name, "valid": true}))
+        }
+        Command::Emit { name, output } => {
+            let prompts = store.indexed().await?;
+            let prompt = select_prompt(&prompts, &name)?;
+            let body = render_prompt(&prompts, prompt, &mut Vec::new())?;
+            let path = output.unwrap_or_else(|| {
+                PathBuf::from(prompt.emit_dir.as_deref().unwrap_or(".")).join(
+                    prompt
+                        .emit_as
+                        .clone()
+                        .unwrap_or_else(|| format!("{}.md", prompt.name)),
+                )
+            });
+            let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            let contents = match extension {
+                "md" => body,
+                "ts" => format!("export default {};\n", serde_json::to_string(&body)?),
+                _ => bail!("emit output must end in .md or .ts"),
+            };
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&path, contents)?;
+            Ok(serde_json::json!({"path": path}))
+        }
+        Command::Import { path } => {
+            let _lock = store.lock()?;
+            let mut prompts = store.load()?;
+            let mut reader = jsonl::open_jsonl(path)?;
+            let mut count = 0;
+            while let Some(prompt) = reader.read_next::<Prompt>()? {
+                if prompts.iter().any(|existing| {
+                    existing.name == prompt.name && existing.version == prompt.version
+                }) {
+                    bail!(
+                        "prompt `{}` version {} already exists",
+                        prompt.name,
+                        prompt.version
+                    );
+                }
+                if prompts
+                    .iter()
+                    .any(|existing| existing.name == prompt.name && existing.id != prompt.id)
+                {
+                    bail!("prompt `{}` has a different id", prompt.name);
+                }
+                prompts.push(prompt);
+                count += 1;
+            }
             store.save(&prompts)?;
-            Ok(serde_json::to_value(select_prompt(&prompts, &name)?)?)
+            Ok(serde_json::json!({"imported": count}))
+        }
+        Command::Schema { command } => match command {
+            SchemaCommand::Create {
+                name,
+                required_sections,
+                optional_sections,
+            } => {
+                let _lock = store.lock()?;
+                let mut schemas = load_schemas(store)?;
+                if schemas.iter().any(|s| s.name == name) {
+                    bail!("schema `{name}` already exists");
+                }
+                let timestamp = now();
+                let schema = Schema {
+                    id: format!(
+                        "schema-{}",
+                        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+                    ),
+                    name,
+                    required_sections,
+                    optional_sections,
+                    rules: vec![],
+                    created_at: timestamp.clone(),
+                    updated_at: timestamp,
+                };
+                schemas.push(schema.clone());
+                jsonl::atomic_write_jsonl(store.schemas_path(), &schemas)?;
+                Ok(serde_json::to_value(schema)?)
+            }
+            SchemaCommand::List => Ok(serde_json::to_value(load_schemas(store)?)?),
+            SchemaCommand::Show { name } => Ok(serde_json::to_value(
+                load_schemas(store)?
+                    .into_iter()
+                    .find(|s| s.name == name)
+                    .with_context(|| format!("schema `{name}` not found"))?,
+            )?),
+        },
+        Command::Stats => {
+            let prompts = store.indexed().await?;
+            let names: std::collections::HashSet<_> = prompts.iter().map(|p| &p.name).collect();
+            Ok(serde_json::json!({"prompts": names.len(), "versions": prompts.len()}))
         }
         Command::Doctor => {
             let source = store.prompts_path();
@@ -415,7 +697,7 @@ fn select_prompt<'a>(prompts: &'a [Prompt], name: &str) -> anyhow::Result<&'a Pr
     prompts
         .iter()
         .filter(|prompt| prompt.name == base && requested.is_none_or(|v| prompt.version == v))
-        .max_by_key(|prompt| (prompt.pinned.is_some(), prompt.version))
+        .max_by_key(|prompt| prompt.version)
         .with_context(|| format!("prompt `{name}` not found"))
 }
 
@@ -423,8 +705,98 @@ fn latest_prompt<'a>(prompts: &'a [Prompt], name: &str) -> anyhow::Result<&'a Pr
     prompts
         .iter()
         .filter(|prompt| prompt.name == name)
-        .max_by_key(|prompt| (prompt.pinned.is_some(), prompt.version))
+        .max_by_key(|prompt| prompt.version)
         .with_context(|| format!("parent prompt `{name}` not found"))
+}
+
+const MAX_INHERIT_DEPTH: usize = 5;
+
+fn load_schemas(store: &Store) -> anyhow::Result<Vec<Schema>> {
+    if !store.schemas_path().exists() {
+        return Ok(vec![]);
+    }
+    let mut reader = jsonl::open_jsonl(store.schemas_path())?;
+    let mut schemas = Vec::new();
+    while let Some(schema) = reader.read_next()? {
+        schemas.push(schema);
+    }
+    Ok(schemas)
+}
+
+fn resolve_sections(
+    prompts: &[Prompt],
+    prompt: &Prompt,
+    stack: &mut Vec<String>,
+) -> anyhow::Result<Vec<Section>> {
+    let mut sections = Vec::new();
+    apply_sections(prompts, prompt, stack, &mut sections)?;
+    Ok(sections)
+}
+
+fn apply_sections(
+    prompts: &[Prompt],
+    prompt: &Prompt,
+    stack: &mut Vec<String>,
+    sections: &mut Vec<Section>,
+) -> anyhow::Result<()> {
+    let key = format!("{}@{}", prompt.name, prompt.version);
+    if stack.contains(&key) {
+        bail!("prompt inheritance cycle: {} -> {key}", stack.join(" -> "));
+    }
+    if stack.len() > MAX_INHERIT_DEPTH {
+        bail!("maximum inheritance depth exceeded");
+    }
+    stack.push(key);
+    for parent in prompt.extends.iter().chain(prompt.mixins.iter()) {
+        apply_sections(prompts, select_prompt(prompts, parent)?, stack, sections)?;
+    }
+    for section in &prompt.sections {
+        merge_section(sections, section.clone());
+    }
+    stack.pop();
+    Ok(())
+}
+
+fn prompt_tree(
+    prompts: &[Prompt],
+    prompt: &Prompt,
+    stack: &mut Vec<String>,
+) -> anyhow::Result<serde_json::Value> {
+    let key = format!("{}@{}", prompt.name, prompt.version);
+    if stack.contains(&key) {
+        bail!("prompt inheritance cycle: {} -> {key}", stack.join(" -> "));
+    }
+    if stack.len() > MAX_INHERIT_DEPTH {
+        bail!("maximum inheritance depth exceeded");
+    }
+    stack.push(key);
+    let parent = prompt
+        .extends
+        .as_ref()
+        .map(|name| prompt_tree(prompts, select_prompt(prompts, name)?, stack))
+        .transpose()?;
+    let mixins = prompt
+        .mixins
+        .iter()
+        .map(|name| prompt_tree(prompts, select_prompt(prompts, name)?, stack))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    stack.pop();
+    Ok(
+        serde_json::json!({"name": prompt.name, "version": prompt.version, "extends": parent, "mixins": mixins}),
+    )
+}
+
+fn merge_section(sections: &mut Vec<Section>, section: Section) {
+    let index = sections.iter().position(|s| s.name == section.name);
+    if section.body.is_empty() {
+        if let Some(i) = index {
+            sections.remove(i);
+        }
+    } else if let Some(i) = index {
+        sections[i] = section;
+    } else {
+        sections.push(section);
+    }
 }
 
 fn render_prompt(
@@ -432,78 +804,104 @@ fn render_prompt(
     prompt: &Prompt,
     stack: &mut Vec<String>,
 ) -> anyhow::Result<String> {
-    let key = format!("{}@{}", prompt.name, prompt.version);
-    if stack.contains(&key) {
-        bail!("prompt inheritance cycle: {} -> {key}", stack.join(" -> "));
-    }
-    stack.push(key);
-    let mut body = if let Some(parent) = &prompt.extends {
-        render_prompt(prompts, latest_prompt(prompts, parent)?, stack)?
-    } else {
-        String::new()
-    };
-    if !body.is_empty() && !body.ends_with('\n') {
-        body.push('\n');
-    }
-    body.push_str(&prompt.body());
-    stack.pop();
-    Ok(body)
+    Ok(resolve_sections(prompts, prompt, stack)?
+        .iter()
+        .map(|s| s.body.as_str())
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
-    let mode = if cli.robot {
-        OutputMode::Robot
-    } else if cli.json {
-        OutputMode::Json
-    } else {
-        let mut args = Vec::new();
-        if let Some(format) = &cli.format {
-            args.extend(["--format", format]);
-        }
-        OutputMode::resolve(args, std::io::stdout().is_terminal()).unwrap_or(OutputMode::Human)
-    };
+    let matches = Cli::command()
+        .mut_args(|arg| {
+            if ["json", "robot", "format", "quiet"].contains(&arg.get_id().as_str()) {
+                arg.global(true)
+            } else {
+                arg
+            }
+        })
+        .get_matches();
+    let cli = Cli::from_arg_matches(&matches).expect("valid arguments");
+    let mode = cli.output.resolve();
+    let quiet = cli.output.quiet;
     let result = async {
         let store = Store::new()?;
         run(cli.command, &store).await
     }
     .await;
-    match (mode, result) {
-        (OutputMode::Json | OutputMode::Robot, Ok(data)) => {
-            println!("{}", ui::json_success(data).unwrap())
+    match result {
+        Ok(data) => {
+            if quiet {
+                return;
+            }
+            if mode == OutputMode::Human {
+                match data {
+                    serde_json::Value::String(text) => println!("{text}"),
+                    serde_json::Value::Array(items) => {
+                        let rows: Vec<Vec<String>> = items
+                            .iter()
+                            .map(|v| {
+                                vec![
+                                    v.get("name")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("-")
+                                        .to_owned(),
+                                    v.get("version").map(|x| x.to_string()).unwrap_or_default(),
+                                    v.get("status")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_owned(),
+                                ]
+                            })
+                            .collect();
+                        println!("{}", ui::table(&["Name", "Version", "Status"], &rows));
+                    }
+                    other => {
+                        let rows: Vec<Vec<String>> = other
+                            .as_object()
+                            .map(|o| {
+                                o.iter()
+                                    .map(|(k, v)| {
+                                        vec![
+                                            k.clone(),
+                                            v.as_str()
+                                                .map(str::to_owned)
+                                                .unwrap_or_else(|| v.to_string()),
+                                        ]
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        println!(
+                            "{}\n{}",
+                            Style::for_stdout().heading("Result"),
+                            ui::table(&["Field", "Value"], &rows)
+                        );
+                    }
+                }
+            } else {
+                println!("{}", Envelope::success(data).serialize(mode).unwrap());
+            }
         }
-        (OutputMode::Json | OutputMode::Robot, Err(error)) => {
-            eprintln!("{}", ui::json_error("error", format!("{error:#}")).unwrap());
-            std::process::exit(ExitCode::General as i32);
-        }
-        (OutputMode::Human, Ok(data)) => match data {
-            serde_json::Value::String(text) => println!("{text}"),
-            other => println!("{}", serde_json::to_string_pretty(&other).unwrap()),
-        },
-        (OutputMode::Human, Err(error)) => {
-            eprintln!(
-                "{}",
-                ui::diagnostic(
-                    DiagnosticLevel::Error,
-                    &format!("{error:#}"),
-                    Style::for_stdout()
-                )
-            );
-            std::process::exit(ExitCode::General as i32);
-        }
-        (OutputMode::Toon, Ok(data)) => {
-            println!("{}", Envelope::success(data).to_toon().unwrap())
-        }
-        (OutputMode::Toon, Err(error)) => {
-            eprintln!(
-                "{}",
-                ui::diagnostic(
-                    DiagnosticLevel::Error,
-                    &format!("{error:#}"),
-                    Style::for_stdout()
-                )
-            );
+        Err(error) => {
+            if mode == OutputMode::Human {
+                eprintln!(
+                    "{}",
+                    ui::diagnostic(
+                        DiagnosticLevel::Error,
+                        &format!("{error:#}"),
+                        Style::for_stdout()
+                    )
+                );
+            } else {
+                println!(
+                    "{}",
+                    Envelope::<serde_json::Value>::failure("error", format!("{error:#}"))
+                        .serialize(mode)
+                        .unwrap()
+                );
+            }
             std::process::exit(ExitCode::General as i32);
         }
     }
