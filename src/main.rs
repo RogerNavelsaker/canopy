@@ -1329,7 +1329,7 @@ async fn audit(
 async fn main() {
     let matches = Cli::command()
         .mut_args(|arg| {
-            if ["json", "robot", "format", "quiet"].contains(&arg.get_id().as_str()) {
+            if ["robot", "format", "quiet"].contains(&arg.get_id().as_str()) {
                 arg.global(true)
             } else {
                 arg
@@ -1349,7 +1349,7 @@ async fn main() {
             if quiet {
                 return;
             }
-            if mode == OutputMode::Human {
+            if mode == OutputMode::Table {
                 match data {
                     serde_json::Value::String(text) => println!("{text}"),
                     serde_json::Value::Array(items) => {
@@ -1399,7 +1399,7 @@ async fn main() {
             }
         }
         Err(error) => {
-            if mode == OutputMode::Human {
+            if mode == OutputMode::Table {
                 eprintln!(
                     "{}",
                     ui::diagnostic(
