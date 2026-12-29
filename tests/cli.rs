@@ -72,7 +72,7 @@ fn init_create_list_show_render_pin_and_rebuild_index() {
         "--body",
         "Review",
     ]);
-    sandbox.json(&["create", "review", "--body", "Updated"]);
+    sandbox.json(&["update", "review", "--body", "Updated"]);
 
     let listed = sandbox.json(&["list", "--json"]);
     assert_eq!(listed["data"].as_array().unwrap().len(), 3);
@@ -85,18 +85,18 @@ fn init_create_list_show_render_pin_and_rebuild_index() {
     let rendered = sandbox.run(&["--json", "render", "review@1"]);
     assert_eq!(
         serde_json::from_slice::<Value>(&rendered.stdout).unwrap()["data"],
-        "Base\nReview"
+        "Review"
     );
 
     sandbox.json(&["--json", "pin", "review", "1"]);
     assert_eq!(
         sandbox.json(&["--json", "show", "review"])["data"]["version"],
-        1
+        3
     );
 
     fs::remove_file(sandbox.0.join(".canopy/index.db")).unwrap();
     let rebuilt = sandbox.json(&["--json", "list"]);
-    assert_eq!(rebuilt["data"].as_array().unwrap().len(), 3);
+    assert_eq!(rebuilt["data"].as_array().unwrap().len(), 4);
     assert!(sandbox.0.join(".canopy/index.db").exists());
 }
 
@@ -169,4 +169,174 @@ fn canopy_name_doctor_and_completions_are_available() {
     assert!(output.contains("canopy"));
     assert!(output.contains("doctor"));
     assert!(output.contains("completions"));
+}
+
+#[test]
+fn versions_merge_and_emit_with_structured_errors() {
+    let sandbox = Sandbox::new();
+    sandbox.json(&["init"]);
+    let first = sandbox.json(&["create", "agent", "--body", "first"]);
+    let second = sandbox.json(&["update", "agent", "--body", "second"]);
+    assert_eq!(first["data"]["id"], second["data"]["id"]);
+    assert_eq!(second["data"]["version"], 2);
+    let duplicate = sandbox.run(&["--json", "create", "agent", "--body", "duplicate"]);
+    assert!(!duplicate.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&duplicate.stdout).unwrap()["ok"],
+        false
+    );
+    sandbox.json(&["pin", "agent", "1"]);
+    assert_eq!(sandbox.json(&["show", "agent"])["data"]["version"], 3);
+    assert_eq!(sandbox.json(&["validate", "agent"])["data"]["valid"], true);
+    sandbox.json(&["emit", "agent", "--output", "out.md"]);
+    assert_eq!(
+        fs::read_to_string(sandbox.0.join("out.md")).unwrap(),
+        "---\nname: agent\n---\n\nfirst\n"
+    );
+    assert!(sandbox.run(&["-V"]).status.success());
+}
+
+#[test]
+fn merges_named_sections_and_reads_emit_aliases() {
+    let sandbox = Sandbox::new();
+    sandbox.json(&["init"]);
+    let path = sandbox.0.join(".canopy/prompts.jsonl");
+    fs::write(&path, concat!(
+        "{\"name\":\"base\",\"version\":1,\"sections\":[{\"name\":\"a\",\"body\":\"old\"},{\"name\":\"b\",\"body\":\"remove\"}]}\n",
+        "{\"name\":\"mixin\",\"version\":1,\"sections\":[{\"name\":\"c\",\"body\":\"mix\"}]}\n",
+        "{\"name\":\"child\",\"version\":1,\"extends\":\"base\",\"mixins\":[\"mixin\"],\"sections\":[{\"name\":\"a\",\"body\":\"new\"},{\"name\":\"b\",\"body\":\"\"}],\"emit_as\":\"out.md\",\"emit_dir\":\"generated\"}\n"
+    )).unwrap();
+    assert_eq!(sandbox.json(&["render", "child"])["data"], "new\nmix");
+    let shown = sandbox.json(&["show", "child"]);
+    assert_eq!(shown["data"]["emitAs"], "out.md");
+    assert_eq!(shown["data"]["emitDir"], "generated");
+    sandbox.json(&["emit", "child"]);
+    assert_eq!(
+        fs::read_to_string(sandbox.0.join("generated/out.md")).unwrap(),
+        "---\nname: child\n---\n\n## a\n\nnew\n\n## c\n\nmix\n"
+    );
+}
+
+#[test]
+fn shared_output_flags_work_before_and_after_subcommands() {
+    let sandbox = Sandbox::new();
+    sandbox.json(&["init"]);
+    let out = sandbox.run(&["list", "--format", "human", "--json"]);
+    assert!(out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["ok"],
+        true
+    );
+    let out = sandbox.run(&["--format", "toon", "show", "missing"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ok: false"));
+}
+
+#[test]
+fn markdown_import_and_metadata_emit_round_trip() {
+    let sandbox = Sandbox::new();
+    sandbox.json(&["init"]);
+    fs::write(sandbox.0.join("source.md"), "---\nname: ignored\ndescription: Review carefully\nmodel: sonnet\ntools:\n  - Read\n  - Write\nmulch:\n  prime:\n    domains: [rust]\n  budget: 120\n  on_empty: warn\n---\nIntro text\n\n## role\nReviewer\n\n## constraints\nBe kind\n").unwrap();
+    let imported = sandbox.json(&["import", "source.md", "--name", "review", "--tag", "code"]);
+    assert_eq!(imported["data"]["description"], "Review carefully");
+    assert_eq!(imported["data"]["sections"][1]["name"], "role");
+    assert_eq!(imported["data"]["mulch"]["prime"]["domains"][0], "rust");
+    sandbox.json(&["emit", "review", "--output", "review.md"]);
+    sandbox.json(&["import", "review.md", "--name", "copy"]);
+    let copy = sandbox.json(&["show", "copy"]);
+    assert_eq!(
+        copy["data"]["frontmatter"]["tools"],
+        serde_json::json!(["Read", "Write"])
+    );
+    assert_eq!(copy["data"]["mulch"]["on_empty"], "warn");
+    assert_eq!(copy["data"]["sections"][2]["body"], "Be kind");
+    sandbox.json(&["emit", "review", "--output", "review.ts"]);
+    let ts = fs::read_to_string(sandbox.0.join("review.ts")).unwrap();
+    assert!(ts.contains("\"model\":\"sonnet\""));
+    assert!(ts.contains("\"mulch\""));
+    let duplicate = sandbox.run(&["import", "source.md", "--name", "review"]);
+    assert!(!duplicate.status.success());
+}
+
+#[test]
+fn metadata_and_mulch_inheritance_respects_override() {
+    let sandbox = Sandbox::new();
+    sandbox.json(&["init"]);
+    fs::write(sandbox.0.join(".canopy/prompts.jsonl"), concat!(
+        "{\"name\":\"base\",\"version\":1,\"sections\":[{\"name\":\"body\",\"body\":\"base\"}],\"frontmatter\":{\"model\":\"base\",\"base\":true},\"mulch\":{\"prime\":{\"domains\":[\"rust\",\"shared\"]},\"budget\":30}}\n",
+        "{\"name\":\"mix\",\"version\":1,\"sections\":[],\"frontmatter\":{\"model\":\"mix\"},\"mulch\":{\"prime\":{\"domains\":[\"shared\",\"cli\"],\"files\":[\"a.rs\"]}}}\n",
+        "{\"name\":\"child\",\"version\":1,\"extends\":\"base\",\"mixins\":[\"mix\"],\"extends_mulch\":true,\"sections\":[],\"mulch\":{\"budget\":50,\"on_empty\":\"error\"}}\n",
+        "{\"name\":\"override\",\"version\":1,\"extends\":\"base\",\"sections\":[],\"mulch\":{\"on_empty\":\"skip\"}}\n"
+    )).unwrap();
+    let details = sandbox.json(&["render", "child", "--details"]);
+    assert_eq!(
+        details["data"]["mulch"]["prime"]["domains"],
+        serde_json::json!(["rust", "shared", "cli"])
+    );
+    assert_eq!(details["data"]["frontmatter"]["model"], "mix");
+    sandbox.json(&["emit", "child", "--output", "child.md"]);
+    sandbox.json(&["import", "child.md", "--name", "copy"]);
+    let copy = sandbox.json(&["show", "copy"]);
+    assert_eq!(copy["data"]["frontmatter"]["model"], "mix");
+    assert_eq!(copy["data"]["frontmatter"]["base"], true);
+    assert_eq!(
+        copy["data"]["mulch"]["prime"]["domains"],
+        serde_json::json!(["rust", "shared", "cli"])
+    );
+    assert_eq!(copy["data"]["mulch"]["budget"], 50.0);
+    sandbox.json(&["emit", "override", "--output", "override.ts"]);
+    let output = fs::read_to_string(sandbox.0.join("override.ts")).unwrap();
+    assert!(output.contains("\"on_empty\":\"skip\""));
+    assert!(!output.contains("rust"));
+}
+
+#[test]
+fn validates_schema_regex_against_inherited_sections() {
+    let sandbox = Sandbox::new();
+    sandbox.json(&["init"]);
+    sandbox.json(&["schema", "create", "agent", "--required-section", "role"]);
+    sandbox.json(&[
+        "schema",
+        "rule",
+        "add",
+        "agent",
+        "--section",
+        "role",
+        "--pattern",
+        "^Reviewer",
+        "--message",
+        "role must start with Reviewer",
+    ]);
+    fs::write(sandbox.0.join(".canopy/prompts.jsonl"), concat!(
+        "{\"name\":\"base\",\"version\":1,\"sections\":[{\"name\":\"role\",\"body\":\"Reviewer for Rust\"}]}\n",
+        "{\"name\":\"good\",\"version\":1,\"extends\":\"base\",\"sections\":[],\"schema\":\"agent\"}\n",
+        "{\"name\":\"bad\",\"version\":1,\"extends\":\"base\",\"sections\":[{\"name\":\"role\",\"body\":\"Author\"}],\"schema\":\"agent\"}\n"
+    )).unwrap();
+    assert_eq!(sandbox.json(&["validate", "good"])["data"]["valid"], true);
+    let bad = sandbox.run(&["validate", "bad"]);
+    assert!(!bad.status.success());
+    let payload: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("role must start with Reviewer")
+    );
+    assert!(
+        !sandbox
+            .run(&[
+                "schema",
+                "rule",
+                "add",
+                "agent",
+                "--section",
+                "role",
+                "--pattern",
+                "[",
+                "--message",
+                "bad"
+            ])
+            .status
+            .success()
+    );
 }
