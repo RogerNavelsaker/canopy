@@ -76,6 +76,12 @@ enum Command {
     },
     Import {
         path: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        no_split: bool,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
     },
     Schema {
         #[command(subcommand)]
@@ -87,6 +93,8 @@ enum Command {
     },
     Render {
         name: String,
+        #[arg(long)]
+        details: bool,
     },
     Pin {
         name: String,
@@ -111,6 +119,23 @@ enum SchemaCommand {
     List,
     Show {
         name: String,
+    },
+    Rule {
+        #[command(subcommand)]
+        command: RuleCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum RuleCommand {
+    Add {
+        name: String,
+        #[arg(long)]
+        section: String,
+        #[arg(long)]
+        pattern: String,
+        #[arg(long)]
+        message: String,
     },
 }
 
@@ -165,14 +190,14 @@ struct Prompt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     frontmatter: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    mulch: Option<serde_json::Value>,
+    mulch: Option<MulchBlock>,
     #[serde(
         default,
-        rename = "extendsMulch",
-        alias = "extends_mulch",
+        rename = "extends_mulch",
+        alias = "extendsMulch",
         skip_serializing_if = "Option::is_none"
     )]
-    extends_mulch: Option<serde_json::Value>,
+    extends_mulch: Option<bool>,
     #[serde(default)]
     status: String,
     #[serde(default)]
@@ -183,6 +208,41 @@ struct Prompt {
     updated_at: String,
     #[serde(flatten)]
     extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct MulchBlock {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prime: Option<MulchPrime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    budget: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    on_empty: Option<MulchOnEmpty>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct MulchPrime {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    domains: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    files: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum MulchOnEmpty {
+    Skip,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ValidationRule {
+    section: String,
+    pattern: String,
+    message: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -206,7 +266,7 @@ struct Schema {
     )]
     optional_sections: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    rules: Vec<serde_json::Value>,
+    rules: Vec<ValidationRule>,
     #[serde(rename = "createdAt")]
     created_at: String,
     #[serde(rename = "updatedAt")]
@@ -442,11 +502,19 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
             let prompts = store.indexed().await?;
             Ok(serde_json::to_value(select_prompt(&prompts, &name)?)?)
         }
-        Command::Render { name } => {
+        Command::Render { name, details } => {
             let prompts = store.indexed().await?;
             let prompt = select_prompt(&prompts, &name)?;
-            let body = render_prompt(&prompts, prompt, &mut Vec::new())?;
-            Ok(serde_json::Value::String(body))
+            if details {
+                let sections = resolve_sections(&prompts, prompt, &mut Vec::new())?;
+                let (frontmatter, mulch) = resolve_metadata(&prompts, prompt, &mut Vec::new())?;
+                Ok(
+                    serde_json::json!({"name": prompt.name, "version": prompt.version, "sections": sections, "frontmatter": frontmatter, "mulch": mulch}),
+                )
+            } else {
+                let body = render_prompt(&prompts, prompt, &mut Vec::new())?;
+                Ok(serde_json::Value::String(body))
+            }
         }
         Command::Pin { name, version } => {
             let _lock = store.lock()?;
@@ -552,6 +620,14 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
             let prompts = store.indexed().await?;
             let prompt = select_prompt(&prompts, &name)?;
             let sections = resolve_sections(&prompts, prompt, &mut Vec::new())?;
+            let (_, resolved_mulch) = resolve_metadata(&prompts, prompt, &mut Vec::new())?;
+            if let Some(mulch) = &resolved_mulch
+                && mulch
+                    .budget
+                    .is_some_and(|budget| !budget.is_finite() || budget < 0.0)
+            {
+                bail!("mulch budget must be non-negative and finite");
+            }
             if let Some(schema_name) = &prompt.schema {
                 let schemas = load_schemas(store)?;
                 let schema = schemas
@@ -563,13 +639,42 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
                         bail!("missing required section `{name}`");
                     }
                 }
+                for rule in &schema.rules {
+                    let pattern = regex::Regex::new(&rule.pattern)
+                        .with_context(|| format!("invalid regex for section `{}`", rule.section))?;
+                    if let Some(section) =
+                        sections.iter().find(|section| section.name == rule.section)
+                        && !pattern.is_match(&section.body)
+                    {
+                        bail!("{}", rule.message);
+                    }
+                }
             }
             Ok(serde_json::json!({"name": name, "valid": true}))
         }
         Command::Emit { name, output } => {
             let prompts = store.indexed().await?;
             let prompt = select_prompt(&prompts, &name)?;
-            let body = render_prompt(&prompts, prompt, &mut Vec::new())?;
+            let sections = resolve_sections(&prompts, prompt, &mut Vec::new())?;
+            let (mut frontmatter, mulch) = resolve_metadata(&prompts, prompt, &mut Vec::new())?;
+            frontmatter.insert("name".into(), serde_json::json!(prompt.name));
+            if let Some(description) = &prompt.description {
+                frontmatter
+                    .entry("description".into())
+                    .or_insert_with(|| serde_json::json!(description));
+            }
+            if let Some(mulch) = mulch {
+                frontmatter.insert("mulch".into(), serde_json::to_value(mulch)?);
+            }
+            let body = if sections.len() == 1 {
+                sections[0].body.clone()
+            } else {
+                sections
+                    .iter()
+                    .map(|section| format!("## {}\n\n{}", section.name, section.body))
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            };
             let path = output.unwrap_or_else(|| {
                 PathBuf::from(prompt.emit_dir.as_deref().unwrap_or(".")).join(
                     prompt
@@ -580,8 +685,16 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
             });
             let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             let contents = match extension {
-                "md" => body,
-                "ts" => format!("export default {};\n", serde_json::to_string(&body)?),
+                "md" => format!(
+                    "---\n{}---\n\n{}\n",
+                    serde_yaml::to_string(&frontmatter)?,
+                    body
+                ),
+                "ts" => format!(
+                    "export const metadata = {};\nexport default {};\n",
+                    serde_json::to_string(&frontmatter)?,
+                    serde_json::to_string(&body)?
+                ),
                 _ => bail!("emit output must end in .md or .ts"),
             };
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -590,7 +703,22 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
             fs::write(&path, contents)?;
             Ok(serde_json::json!({"path": path}))
         }
-        Command::Import { path } => {
+        Command::Import {
+            path,
+            name,
+            no_split,
+            tags,
+        } => {
+            if path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            {
+                return import_markdown(store, &path, name, no_split, tags);
+            }
+            if name.is_some() || no_split || !tags.is_empty() {
+                bail!("--name, --no-split and --tag are only valid for Markdown import");
+            }
             let _lock = store.lock()?;
             let mut prompts = store.load()?;
             let mut reader = jsonl::open_jsonl(path)?;
@@ -644,6 +772,32 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
                 schemas.push(schema.clone());
                 jsonl::atomic_write_jsonl(store.schemas_path(), &schemas)?;
                 Ok(serde_json::to_value(schema)?)
+            }
+            SchemaCommand::Rule {
+                command:
+                    RuleCommand::Add {
+                        name,
+                        section,
+                        pattern,
+                        message,
+                    },
+            } => {
+                regex::Regex::new(&pattern).context("invalid rule regex")?;
+                let _lock = store.lock()?;
+                let mut schemas = load_schemas(store)?;
+                let schema = schemas
+                    .iter_mut()
+                    .find(|schema| schema.name == name)
+                    .with_context(|| format!("schema `{name}` not found"))?;
+                schema.rules.push(ValidationRule {
+                    section,
+                    pattern,
+                    message,
+                });
+                schema.updated_at = now();
+                let result = serde_json::to_value(&*schema)?;
+                jsonl::atomic_write_jsonl(store.schemas_path(), &schemas)?;
+                Ok(result)
             }
             SchemaCommand::List => Ok(serde_json::to_value(load_schemas(store)?)?),
             SchemaCommand::Show { name } => Ok(serde_json::to_value(
@@ -755,6 +909,207 @@ fn apply_sections(
     }
     stack.pop();
     Ok(())
+}
+
+type Frontmatter = std::collections::BTreeMap<String, serde_json::Value>;
+
+fn resolve_metadata(
+    prompts: &[Prompt],
+    prompt: &Prompt,
+    stack: &mut Vec<String>,
+) -> anyhow::Result<(Frontmatter, Option<MulchBlock>)> {
+    let key = format!("{}@{}", prompt.name, prompt.version);
+    if stack.contains(&key) {
+        bail!("prompt inheritance cycle: {} -> {key}", stack.join(" -> "));
+    }
+    if stack.len() > MAX_INHERIT_DEPTH {
+        bail!("maximum inheritance depth exceeded");
+    }
+    stack.push(key);
+    let mut frontmatter = Frontmatter::new();
+    let mut mulch = None;
+    for parent in prompt.extends.iter().chain(prompt.mixins.iter()) {
+        let (inherited_frontmatter, inherited_mulch) =
+            resolve_metadata(prompts, select_prompt(prompts, parent)?, stack)?;
+        frontmatter.extend(inherited_frontmatter);
+        if prompt.extends_mulch.unwrap_or(false) {
+            mulch = merge_mulch(mulch, inherited_mulch);
+        }
+    }
+    if let Some(own) = &prompt.frontmatter {
+        frontmatter.extend(own.clone());
+    }
+    mulch = if prompt.extends_mulch.unwrap_or(false) {
+        merge_mulch(mulch, prompt.mulch.clone())
+    } else {
+        prompt.mulch.clone()
+    };
+    stack.pop();
+    Ok((frontmatter, mulch))
+}
+
+fn merge_mulch(base: Option<MulchBlock>, overlay: Option<MulchBlock>) -> Option<MulchBlock> {
+    match (base, overlay) {
+        (None, value) | (value, None) => value,
+        (Some(mut base), Some(overlay)) => {
+            if let Some(prime) = overlay.prime {
+                let base_prime = base.prime.get_or_insert_with(MulchPrime::default);
+                union_strings(&mut base_prime.domains, prime.domains);
+                union_strings(&mut base_prime.files, prime.files);
+            }
+            if overlay.budget.is_some() {
+                base.budget = overlay.budget;
+            }
+            if overlay.on_empty.is_some() {
+                base.on_empty = overlay.on_empty;
+            }
+            Some(base)
+        }
+    }
+}
+
+fn union_strings(base: &mut Option<Vec<String>>, overlay: Option<Vec<String>>) {
+    if let Some(overlay) = overlay {
+        let base = base.get_or_insert_with(Vec::new);
+        for item in overlay {
+            if !base.contains(&item) {
+                base.push(item);
+            }
+        }
+    }
+}
+
+fn import_markdown(
+    store: &Store,
+    path: &Path,
+    name: Option<String>,
+    no_split: bool,
+    tags: Vec<String>,
+) -> anyhow::Result<serde_json::Value> {
+    let name = name.context("--name is required for Markdown import")?;
+    let content =
+        fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let (mut frontmatter, body) = parse_markdown(&content)?;
+    frontmatter.remove("name");
+    let description = match frontmatter.remove("description") {
+        Some(serde_json::Value::String(description)) => Some(description),
+        Some(other) => {
+            frontmatter.insert("description".into(), other);
+            None
+        }
+        None => None,
+    };
+    let mulch = frontmatter
+        .remove("mulch")
+        .map(serde_json::from_value)
+        .transpose()?;
+    let sections = if no_split {
+        vec![Section {
+            name: "body".into(),
+            body: body.trim().into(),
+            required: None,
+        }]
+    } else {
+        split_markdown(body)
+    };
+    let _lock = store.lock()?;
+    let mut prompts = store.load()?;
+    let previous = prompts
+        .iter()
+        .filter(|p| p.name == name)
+        .max_by_key(|p| p.version);
+    if previous.is_some_and(|p| p.status != "archived") {
+        bail!("prompt `{name}` already exists");
+    }
+    let version = previous.map_or(1, |p| p.version + 1);
+    let id = match previous {
+        Some(p) => p.id.clone(),
+        None => format!(
+            "canopy-{:x}",
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ),
+    };
+    let timestamp = now();
+    let prompt = Prompt {
+        id,
+        name,
+        version,
+        description,
+        sections,
+        extends: None,
+        mixins: vec![],
+        tags,
+        schema: None,
+        emit_as: None,
+        emit_dir: None,
+        pinned: None,
+        frontmatter: (!frontmatter.is_empty()).then_some(frontmatter),
+        mulch,
+        extends_mulch: None,
+        status: "active".into(),
+        created_at: timestamp.clone(),
+        updated_at: timestamp,
+        extra: Default::default(),
+    };
+    prompts.push(prompt.clone());
+    store.save(&prompts)?;
+    Ok(serde_json::to_value(prompt)?)
+}
+
+fn parse_markdown(content: &str) -> anyhow::Result<(Frontmatter, &str)> {
+    let mut lines = content.split_inclusive('\n');
+    if lines
+        .next()
+        .is_none_or(|line| line.trim_end_matches(['\r', '\n']) != "---")
+    {
+        return Ok((Frontmatter::new(), content));
+    }
+    let mut offset = content.find('\n').map_or(content.len(), |i| i + 1);
+    let start = offset;
+    for line in lines {
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            let frontmatter = if content[start..offset].trim().is_empty() {
+                Frontmatter::new()
+            } else {
+                serde_yaml::from_str::<Frontmatter>(&content[start..offset])
+                    .context("invalid Markdown frontmatter")?
+            };
+            return Ok((frontmatter, &content[offset + line.len()..]));
+        }
+        offset += line.len();
+    }
+    bail!("unterminated Markdown frontmatter")
+}
+
+fn split_markdown(body: &str) -> Vec<Section> {
+    let mut result = Vec::new();
+    let mut name = "intro".to_owned();
+    let mut lines = Vec::new();
+    for line in body.lines() {
+        if let Some(heading) = line.strip_prefix("## ") {
+            let content = lines.join("\n");
+            if !content.trim().is_empty() {
+                result.push(Section {
+                    name,
+                    body: content.trim().into(),
+                    required: None,
+                });
+            }
+            name = heading.trim().into();
+            lines.clear();
+        } else {
+            lines.push(line);
+        }
+    }
+    let content = lines.join("\n");
+    if !content.trim().is_empty() {
+        result.push(Section {
+            name,
+            body: content.trim().into(),
+            required: None,
+        });
+    }
+    result
 }
 
 fn prompt_tree(
