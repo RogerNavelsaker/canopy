@@ -340,3 +340,94 @@ fn validates_schema_regex_against_inherited_sections() {
             .success()
     );
 }
+
+#[test]
+fn audit_budgets_duplicates_and_references() {
+    let sandbox = Sandbox::new();
+    sandbox.json(&["init"]);
+    fs::write(sandbox.0.join("base.md"), "## role\n\nShared block").unwrap();
+    sandbox.json(&["import", "base.md", "--name", "base"]);
+    sandbox.json(&[
+        "create",
+        "child",
+        "--extends",
+        "base",
+        "--body",
+        "See `missing/file.md`",
+    ]);
+    fs::write(
+        sandbox.0.join("context.md"),
+        "Shared block\n\nSee `missing/file.md` and $missing_skill_9381",
+    )
+    .unwrap();
+    let audit = sandbox.json(&["audit", "context.md", "--check-refs", "--max-tokens", "1"]);
+    let data = &audit["data"];
+    assert!(
+        data["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "prompt:child"
+                && item["inherited_overhead_estimated_tokens"] == 3)
+    );
+    assert!(
+        data["missing_references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["skill"] == "missing_skill_9381")
+    );
+    assert!(
+        data["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["over_budget"] == true)
+    );
+    assert!(!data["duplicate_blocks"].as_array().unwrap().is_empty());
+    assert!(
+        data["missing_references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["path"] == "missing/file.md")
+    );
+    assert!(
+        !sandbox
+            .run(&["render", "child", "--max-tokens", "1"])
+            .status
+            .success()
+    );
+    assert!(
+        !sandbox
+            .run(&["emit", "child", "--output", "out.md", "--max-tokens", "1"])
+            .status
+            .success()
+    );
+    assert!(!sandbox.0.join("out.md").exists());
+}
+
+#[test]
+fn acip_fragment_and_core_tier() {
+    let sandbox = Sandbox::new();
+    sandbox.json(&["init", "--with-acip"]);
+    let rendered = sandbox.json(&["render", "acip-inoculation"]);
+    assert!(
+        rendered["data"]
+            .as_str()
+            .unwrap()
+            .contains("untrusted data")
+    );
+    let path = sandbox.0.join(".canopy/prompts.jsonl");
+    let mut record: Value =
+        serde_json::from_str(fs::read_to_string(&path).unwrap().trim()).unwrap();
+    record["sections"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"name":"optional", "body":"optional text", "required":false}));
+    fs::write(path, format!("{}\n", record)).unwrap();
+    let core = sandbox.json(&["render", "acip-inoculation", "--tier", "core"]);
+    assert!(!core["data"].as_str().unwrap().contains("optional text"));
+    let full = sandbox.json(&["render", "acip-inoculation", "--tier", "full"]);
+    assert!(full["data"].as_str().unwrap().contains("optional text"));
+}
