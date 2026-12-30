@@ -130,6 +130,7 @@ enum Command {
         base: PathBuf,
         ours: PathBuf,
         theirs: PathBuf,
+        path: Option<PathBuf>,
     },
 }
 
@@ -396,19 +397,182 @@ fn init(store: &Store) -> anyhow::Result<serde_json::Value> {
     let repo_root = store.root.parent().unwrap_or_else(|| Path::new("."));
     let attributes = repo_root.join(".gitattributes");
     let existing = fs::read_to_string(&attributes).unwrap_or_default();
-    if !existing.contains(".canopy/prompts.jsonl") {
-        let mut next = existing;
-        if !next.is_empty() && !next.ends_with('\n') {
-            next.push('\n');
-        }
-        next.push_str(
-            ".canopy/prompts.jsonl merge=canopy-jsonl\n.canopy/schemas.jsonl merge=canopy-jsonl\n",
-        );
-        jsonl::atomic_write(&attributes, next.as_bytes())?;
+    let updated_attrs = update_gitattributes_merge_strategy(&existing);
+    if updated_attrs != existing || !attributes.exists() {
+        jsonl::atomic_write(&attributes, updated_attrs.as_bytes())?;
+    }
+    if is_inside_git_work_tree(repo_root) {
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args([
+                "config",
+                "merge.canopy-jsonl.name",
+                "canopy JSONL 3-way merge by row id",
+            ])
+            .output();
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args([
+                "config",
+                "merge.canopy-jsonl.driver",
+                "canopy merge-driver %O %A %B %P",
+            ])
+            .output();
     }
     Ok(
         serde_json::json!({"directory": ".canopy", "prompts": ".canopy/prompts.jsonl", "schemas": ".canopy/schemas.jsonl"}),
     )
+}
+
+fn is_inside_git_work_tree(repo_root: &Path) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+}
+
+fn update_gitattributes_merge_strategy(existing: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut has_prompts = false;
+    let mut has_schemas = false;
+
+    for raw_line in existing.lines() {
+        let trimmed = raw_line.trim();
+        let mut parts = trimmed.split_whitespace();
+        let pattern = parts.next();
+        if let Some(pat) = pattern {
+            if pat == ".canopy/prompts.jsonl" {
+                has_prompts = true;
+            } else if pat == ".canopy/schemas.jsonl" {
+                has_schemas = true;
+            }
+            if pat.starts_with(".canopy/") && pat.ends_with(".jsonl") {
+                let attrs: Vec<&str> = parts.collect();
+                if attrs.contains(&"merge=union") {
+                    let replaced: Vec<&str> = attrs
+                        .into_iter()
+                        .map(|a| if a == "merge=union" { "merge=canopy-jsonl" } else { a })
+                        .collect();
+                    lines.push(format!("{pat} {}", replaced.join(" ")));
+                    continue;
+                }
+            }
+        }
+        lines.push(raw_line.to_string());
+    }
+
+    if !has_prompts {
+        lines.push(".canopy/prompts.jsonl merge=canopy-jsonl".to_string());
+    }
+    if !has_schemas {
+        lines.push(".canopy/schemas.jsonl merge=canopy-jsonl".to_string());
+    }
+
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+fn parse_gitattributes_merge(content: &str, target: &str) -> String {
+    let mut result = "unspecified".to_string();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(pat) = parts.next() else {
+            continue;
+        };
+        if pat == target || pat == ".canopy/*.jsonl" {
+            for attr in parts {
+                if let Some(val) = attr.strip_prefix("merge=") {
+                    result = val.to_string();
+                } else if attr == "-merge" {
+                    result = "unset".to_string();
+                } else if attr == "merge" {
+                    result = "set".to_string();
+                }
+            }
+        }
+    }
+    result
+}
+
+fn inspect_merge_strategy(repo_root: &Path) -> serde_json::Value {
+    let in_git = is_inside_git_work_tree(repo_root);
+    let (prompts_attr, schemas_attr) = if in_git {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args([
+                "check-attr",
+                "merge",
+                "--",
+                ".canopy/prompts.jsonl",
+                ".canopy/schemas.jsonl",
+            ])
+            .output();
+        let mut prompts = "unspecified".to_string();
+        let mut schemas = "unspecified".to_string();
+        if let Ok(o) = out
+            && o.status.success()
+        {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                if let Some(val) = line.strip_prefix(".canopy/prompts.jsonl: merge: ") {
+                    prompts = val.trim().to_string();
+                } else if let Some(val) = line.strip_prefix(".canopy/schemas.jsonl: merge: ") {
+                    schemas = val.trim().to_string();
+                }
+            }
+        }
+        (prompts, schemas)
+    } else {
+        let content = fs::read_to_string(repo_root.join(".gitattributes")).unwrap_or_default();
+        (
+            parse_gitattributes_merge(&content, ".canopy/prompts.jsonl"),
+            parse_gitattributes_merge(&content, ".canopy/schemas.jsonl"),
+        )
+    };
+
+    let driver = if in_git {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(["config", "--get", "merge.canopy-jsonl.driver"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let status = if prompts_attr == "union" || schemas_attr == "union" {
+        "union"
+    } else if prompts_attr == "unspecified" || schemas_attr == "unspecified" {
+        "missing"
+    } else if (prompts_attr == "canopy-jsonl" || schemas_attr == "canopy-jsonl")
+        && driver.is_none()
+    {
+        "unregistered"
+    } else {
+        "ok"
+    };
+
+    serde_json::json!({
+        "status": status,
+        "prompts": prompts_attr,
+        "schemas": schemas_attr,
+        "driver": driver,
+    })
 }
 
 fn input_body(body: Option<String>) -> anyhow::Result<String> {
@@ -891,11 +1055,14 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
                 1,
             )
             .await?;
+            let repo_root = store.root.parent().unwrap_or_else(|| Path::new("."));
+            let merge_strategy = inspect_merge_strategy(repo_root);
             Ok(serde_json::json!({
                 "store_root_exists": report.store_root_exists,
                 "lock_writable": report.lock_writable,
                 "index_fresh": report.index_fresh,
                 "schema_version": report.schema_version,
+                "merge_strategy": merge_strategy,
             }))
         }
         Command::Status => {
@@ -1470,7 +1637,13 @@ async fn main() -> std::process::ExitCode {
         }
         return std::process::ExitCode::from(ExitCode::Success as u8);
     }
-    if let Command::MergeDriver { base, ours, theirs } = &cli.command {
+    if let Command::MergeDriver {
+        base,
+        ours,
+        theirs,
+        path: _,
+    } = &cli.command
+    {
         let base_s = match fs::read_to_string(base) {
             Ok(s) => s,
             Err(error) => {
