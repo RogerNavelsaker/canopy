@@ -1,6 +1,7 @@
 use anyhow::{Context, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use rhizome::{
+    capabilities::{format_capabilities, from_clap},
     completions::CompletionShell,
     doctor,
     index::{self, Source, SourceRecord},
@@ -119,9 +120,10 @@ enum Command {
         version: u64,
     },
     Doctor,
+    Capabilities,
     Completions {
         #[arg(value_enum)]
-        shell: ShellArg,
+        shell: CompletionShell,
     },
 }
 
@@ -161,28 +163,6 @@ enum RuleCommand {
 enum Tier {
     Core,
     Full,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum ShellArg {
-    Bash,
-    Zsh,
-    Fish,
-    Nushell,
-    #[value(name = "powershell")]
-    PowerShell,
-}
-
-impl From<ShellArg> for CompletionShell {
-    fn from(shell: ShellArg) -> Self {
-        match shell {
-            ShellArg::Bash => Self::Bash,
-            ShellArg::Zsh => Self::Zsh,
-            ShellArg::Fish => Self::Fish,
-            ShellArg::Nushell => Self::Nushell,
-            ShellArg::PowerShell => Self::PowerShell,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -887,10 +867,17 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
                 "schema_version": report.schema_version,
             }))
         }
+        Command::Capabilities => {
+            let caps = from_clap(env!("CARGO_PKG_NAME"), &Cli::command());
+            Ok(serde_json::Value::String(format_capabilities(
+                &caps,
+                OutputMode::Table,
+            )?))
+        }
         Command::Completions { shell } => {
             let mut command = Cli::command();
             let mut output = Vec::new();
-            rhizome::completions::generate_completions(&mut command, shell.into(), &mut output);
+            rhizome::completions::generate_completions(&mut command, shell, &mut output);
             Ok(serde_json::Value::String(String::from_utf8(output)?))
         }
     }
@@ -1326,7 +1313,7 @@ async fn audit(
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
     let matches = Cli::command()
         .mut_args(|arg| {
             if ["robot", "format", "quiet"].contains(&arg.get_id().as_str()) {
@@ -1347,7 +1334,7 @@ async fn main() {
     match result {
         Ok(data) => {
             if quiet {
-                return;
+                return std::process::ExitCode::from(ExitCode::Success as u8);
             }
             if mode == OutputMode::Table {
                 match data {
@@ -1397,6 +1384,7 @@ async fn main() {
             } else {
                 println!("{}", Envelope::success(data).serialize(mode).unwrap());
             }
+            std::process::ExitCode::from(ExitCode::Success as u8)
         }
         Err(error) => {
             if mode == OutputMode::Table {
@@ -1416,7 +1404,7 @@ async fn main() {
                         .unwrap()
                 );
             }
-            std::process::exit(ExitCode::General as i32);
+            std::process::ExitCode::from(ExitCode::General as u8)
         }
     }
 }
