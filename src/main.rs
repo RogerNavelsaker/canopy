@@ -337,7 +337,7 @@ impl Store {
     }
 
     async fn indexed(&self) -> anyhow::Result<Vec<Prompt>> {
-        let _lock = self.lock_with(LockMode::Shared)?;
+        let _lock = self.lock_with(LockMode::Exclusive)?;
         let path = self.prompts_path();
         if !path.exists() {
             bail!("canopy is not initialized; run `canopy init` first");
@@ -388,13 +388,14 @@ fn init(store: &Store) -> anyhow::Result<serde_json::Value> {
     }
     jsonl::atomic_write_jsonl::<Prompt>(&path, &[])?;
     jsonl::atomic_write_jsonl::<Schema>(&store.schemas_path(), &[])?;
-    fs::write(
-        store.root.join("config.yaml"),
-        "project: canopy\nversion: 1\ntargets:\n  default:\n    dir: agents\n    default: true\n",
+    jsonl::atomic_write(
+        &store.root.join("config.yaml"),
+        b"project: canopy\nversion: 1\ntargets:\n  default:\n    dir: agents\n    default: true\n",
     )?;
     jsonl::atomic_write(&store.root.join(".gitignore"), b"*.lock\n")?;
-    let attributes = Path::new(".gitattributes");
-    let existing = fs::read_to_string(attributes).unwrap_or_default();
+    let repo_root = store.root.parent().unwrap_or_else(|| Path::new("."));
+    let attributes = repo_root.join(".gitattributes");
+    let existing = fs::read_to_string(&attributes).unwrap_or_default();
     if !existing.contains(".canopy/prompts.jsonl") {
         let mut next = existing;
         if !next.is_empty() && !next.ends_with('\n') {
@@ -403,7 +404,7 @@ fn init(store: &Store) -> anyhow::Result<serde_json::Value> {
         next.push_str(
             ".canopy/prompts.jsonl merge=canopy-jsonl\n.canopy/schemas.jsonl merge=canopy-jsonl\n",
         );
-        jsonl::atomic_write(attributes, next.as_bytes())?;
+        jsonl::atomic_write(&attributes, next.as_bytes())?;
     }
     Ok(
         serde_json::json!({"directory": ".canopy", "prompts": ".canopy/prompts.jsonl", "schemas": ".canopy/schemas.jsonl"}),
@@ -436,6 +437,7 @@ fn now() -> String {
 async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Value> {
     match command {
         Command::Init { with_acip } => {
+            let _lock = store.lock()?;
             let result = init(store)?;
             if with_acip {
                 let prompt: Prompt = serde_json::from_value(serde_json::json!({
@@ -457,6 +459,7 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
             extends,
             body,
         } => {
+            validate_prompt_name(&name)?;
             let body = input_body(body)?;
             let _lock = store.lock()?;
             let mut prompts = store.load()?;
@@ -591,6 +594,9 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
             let _lock = store.lock()?;
             let mut prompts = store.load()?;
             let mut prompt = latest_prompt(&prompts, &name)?.clone();
+            if prompt.status == "archived" {
+                bail!("prompt `{name}` is archived; use `create` to unarchive");
+            }
             prompt.version += 1;
             prompt.updated_at = now();
             prompt.pinned = None;
@@ -730,14 +736,21 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
                     .collect::<Vec<_>>()
                     .join("\n\n")
             };
-            let path = output.unwrap_or_else(|| {
-                PathBuf::from(prompt.emit_dir.as_deref().unwrap_or(".")).join(
-                    prompt
+            let path = match output {
+                Some(path) => path,
+                None => {
+                    validate_prompt_name(&prompt.name)?;
+                    let emit_dir = prompt.emit_dir.as_deref().unwrap_or(".");
+                    validate_relative_path(Path::new(emit_dir), "emit_dir")?;
+                    let emit_as = prompt
                         .emit_as
                         .clone()
-                        .unwrap_or_else(|| format!("{}.md", prompt.name)),
-                )
-            });
+                        .unwrap_or_else(|| format!("{}.md", prompt.name));
+                    validate_relative_path(Path::new(&emit_as), "emit_as")?;
+                    let repo_root = store.root.parent().unwrap_or_else(|| Path::new("."));
+                    repo_root.join(emit_dir).join(emit_as)
+                }
+            };
             let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             let contents = match extension {
                 "md" => format!(
@@ -756,7 +769,7 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&path, contents)?;
+            jsonl::atomic_write(&path, contents.as_bytes())?;
             Ok(serde_json::json!({"path": path}))
         }
         Command::Import {
@@ -904,6 +917,37 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
         Command::Completions { .. } => unreachable!("handled in main"),
         Command::MergeDriver { .. } => unreachable!("handled in main"),
     }
+}
+
+fn validate_prompt_name(name: &str) -> anyhow::Result<()> {
+    if name.is_empty()
+        || name.contains('@')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+    {
+        bail!("invalid prompt name `{name}`: must not be empty or contain `@`, `/`, `\\`, or `..`");
+    }
+    Ok(())
+}
+
+fn validate_relative_path(path: &Path, label: &str) -> anyhow::Result<()> {
+    if path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        bail!(
+            "invalid {label} `{}`: must be a relative path without `..`",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn select_prompt<'a>(prompts: &'a [Prompt], name: &str) -> anyhow::Result<&'a Prompt> {
@@ -1055,6 +1099,7 @@ fn import_markdown(
     tags: Vec<String>,
 ) -> anyhow::Result<serde_json::Value> {
     let name = name.context("--name is required for Markdown import")?;
+    validate_prompt_name(&name)?;
     let content =
         fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let (mut frontmatter, body) = parse_markdown(&content)?;
@@ -1369,7 +1414,7 @@ impl std::error::Error for CliError {}
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    let matches = Cli::command()
+    let matches = match Cli::command()
         .mut_args(|arg| {
             if ["robot", "format", "quiet"].contains(&arg.get_id().as_str()) {
                 arg.global(true)
@@ -1377,7 +1422,29 @@ async fn main() -> std::process::ExitCode {
                 arg
             }
         })
-        .get_matches();
+        .try_get_matches()
+    {
+        Ok(matches) => matches,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let _ = err.print();
+                return std::process::ExitCode::from(ExitCode::Success as u8);
+            }
+            let args: Vec<String> = std::env::args().collect();
+            let quiet = args.iter().any(|arg| arg == "--quiet" || arg == "-q");
+            if let Ok(mode) = OutputMode::for_stdout(args.iter().map(String::as_str))
+                && mode != OutputMode::Table
+            {
+                let _ = emit_failure(mode, ErrorCode::Usage, &err.to_string(), quiet);
+            } else if !quiet {
+                let _ = err.print();
+            }
+            return std::process::ExitCode::from(ExitCode::Usage as u8);
+        }
+    };
     let cli = Cli::from_arg_matches(&matches).expect("valid arguments");
     let mode = cli.output.resolve();
     let quiet = cli.output.quiet;
