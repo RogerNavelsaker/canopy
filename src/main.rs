@@ -867,13 +867,7 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
                 "schema_version": report.schema_version,
             }))
         }
-        Command::Capabilities => {
-            let caps = from_clap(env!("CARGO_PKG_NAME"), &Cli::command());
-            Ok(serde_json::Value::String(format_capabilities(
-                &caps,
-                OutputMode::Table,
-            )?))
-        }
+        Command::Capabilities => unreachable!("handled in main"),
         Command::Completions { shell } => {
             let mut command = Cli::command();
             let mut output = Vec::new();
@@ -1326,6 +1320,19 @@ async fn main() -> std::process::ExitCode {
     let cli = Cli::from_arg_matches(&matches).expect("valid arguments");
     let mode = cli.output.resolve();
     let quiet = cli.output.quiet;
+    if matches!(cli.command, Command::Capabilities) {
+        let caps = from_clap(env!("CARGO_PKG_NAME"), &Cli::command());
+        if !quiet {
+            match format_capabilities(&caps, mode) {
+                Ok(text) => println!("{text}"),
+                Err(error) => {
+                    eprintln!("Error: {error}");
+                    return std::process::ExitCode::from(ExitCode::General as u8);
+                }
+            }
+        }
+        return std::process::ExitCode::from(ExitCode::Success as u8);
+    }
     let result = async {
         let store = Store::new()?;
         run(cli.command, &store).await
