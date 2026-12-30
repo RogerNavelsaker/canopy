@@ -646,3 +646,128 @@ fn concurrent_list_render_and_archived_update_rejection() {
     let update_archived = sandbox.run(&["update", "p1", "--body", "new"]);
     assert!(!update_archived.status.success());
 }
+
+#[test]
+fn init_in_git_repo_configures_merge_driver_and_replaces_union() {
+    let sandbox = Sandbox::new();
+    let git_init = Command::new("git")
+        .arg("-C")
+        .arg(&sandbox.0)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+
+    fs::write(
+        sandbox.0.join(".gitattributes"),
+        ".canopy/*.jsonl merge=union\n*.md merge=custom\n",
+    )
+    .unwrap();
+
+    sandbox.json(&["init"]);
+
+    let attrs = fs::read_to_string(sandbox.0.join(".gitattributes")).unwrap();
+    assert!(!attrs.contains("merge=union"), "legacy union remained: {attrs}");
+    assert!(attrs.contains(".canopy/*.jsonl merge=canopy-jsonl"));
+    assert!(attrs.contains("*.md merge=custom"));
+    assert!(attrs.contains(".canopy/prompts.jsonl merge=canopy-jsonl"));
+    assert!(attrs.contains(".canopy/schemas.jsonl merge=canopy-jsonl"));
+
+    let driver = Command::new("git")
+        .arg("-C")
+        .arg(&sandbox.0)
+        .args(["config", "--get", "merge.canopy-jsonl.driver"])
+        .output()
+        .unwrap();
+    assert!(driver.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&driver.stdout).trim(),
+        "canopy merge-driver %O %A %B %P"
+    );
+
+    let name = Command::new("git")
+        .arg("-C")
+        .arg(&sandbox.0)
+        .args(["config", "--get", "merge.canopy-jsonl.name"])
+        .output()
+        .unwrap();
+    assert!(name.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&name.stdout).trim(),
+        "canopy JSONL 3-way merge by row id"
+    );
+
+    let doctor = sandbox.json(&["--format", "json", "doctor"]);
+    assert_eq!(doctor["data"]["merge_strategy"]["status"], "ok");
+    assert_eq!(doctor["data"]["merge_strategy"]["prompts"], "canopy-jsonl");
+    assert_eq!(doctor["data"]["merge_strategy"]["schemas"], "canopy-jsonl");
+    assert_eq!(
+        doctor["data"]["merge_strategy"]["driver"],
+        "canopy merge-driver %O %A %B %P"
+    );
+}
+
+#[test]
+fn doctor_flags_union_missing_and_unregistered_merge_strategy() {
+    let sandbox = Sandbox::new();
+    let git_init = Command::new("git")
+        .arg("-C")
+        .arg(&sandbox.0)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+
+    sandbox.json(&["init"]);
+
+    // Unset driver -> unregistered
+    let unset = Command::new("git")
+        .arg("-C")
+        .arg(&sandbox.0)
+        .args(["config", "--unset", "merge.canopy-jsonl.driver"])
+        .output()
+        .unwrap();
+    assert!(unset.status.success());
+    let doctor_unreg = sandbox.json(&["--format", "json", "doctor"]);
+    assert_eq!(doctor_unreg["data"]["merge_strategy"]["status"], "unregistered");
+
+    // Legacy union -> union
+    fs::write(
+        sandbox.0.join(".gitattributes"),
+        ".canopy/prompts.jsonl merge=union\n.canopy/schemas.jsonl merge=union\n",
+    )
+    .unwrap();
+    let doctor_union = sandbox.json(&["--format", "json", "doctor"]);
+    assert_eq!(doctor_union["data"]["merge_strategy"]["status"], "union");
+
+    // Missing .gitattributes -> missing
+    fs::remove_file(sandbox.0.join(".gitattributes")).unwrap();
+    let doctor_missing = sandbox.json(&["--format", "json", "doctor"]);
+    assert_eq!(doctor_missing["data"]["merge_strategy"]["status"], "missing");
+}
+
+#[test]
+fn merge_driver_accepts_optional_fourth_path_arg() {
+    let sandbox = Sandbox::new();
+    let base = sandbox.0.join("base.jsonl");
+    let ours = sandbox.0.join("ours.jsonl");
+    let theirs = sandbox.0.join("theirs.jsonl");
+    fs::write(&base, "{\"id\":\"1\",\"v\":1}\n").unwrap();
+    fs::write(&ours, "{\"id\":\"1\",\"v\":1}\n").unwrap();
+    fs::write(&theirs, "{\"id\":\"1\",\"v\":2}\n").unwrap();
+
+    let out = sandbox.run(&[
+        "merge-driver",
+        base.to_str().unwrap(),
+        ours.to_str().unwrap(),
+        theirs.to_str().unwrap(),
+        ".canopy/prompts.jsonl",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let merged = fs::read_to_string(&ours).unwrap();
+    assert!(merged.contains("\"v\":2"));
+}
