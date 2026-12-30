@@ -431,3 +431,20 @@ fn acip_fragment_and_core_tier() {
     let full = sandbox.json(&["render", "acip-inoculation", "--tier", "full"]);
     assert!(full["data"].as_str().unwrap().contains("optional text"));
 }
+
+#[test]
+fn capabilities_json_and_table() {
+    let sandbox = Sandbox::new();
+    let json_out = sandbox.json(&["capabilities", "--format", "json"]);
+    assert_eq!(json_out["ok"], true);
+    assert!(json_out["data"]["commands"].is_array());
+
+    let table_out = sandbox.run(&["capabilities", "--format", "table"]);
+    assert!(
+        table_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&table_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&table_out.stdout);
+    assert!(!stdout.trim().is_empty());
+}
