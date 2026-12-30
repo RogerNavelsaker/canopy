@@ -528,3 +528,121 @@ fn merge_driver_clean_and_conflict() {
     ]);
     assert!(!conflict.status.success());
 }
+
+#[test]
+fn emit_rejects_traversal_and_absolute_paths() {
+    let sandbox = Sandbox::new();
+    sandbox.json(&["init"]);
+    sandbox.json(&["create", "safe", "--body", "hello"]);
+
+    let prompts_path = sandbox.0.join(".canopy/prompts.jsonl");
+    let raw = fs::read_to_string(&prompts_path).unwrap();
+
+    // Test emit_dir with ..
+    let bad_dir = raw.replace(
+        "\"name\":\"safe\"",
+        "\"name\":\"safe\",\"emit_dir\":\"../escape\"",
+    );
+    fs::write(&prompts_path, &bad_dir).unwrap();
+    let out = sandbox.run(&["emit", "safe"]);
+    assert!(!out.status.success());
+
+    // Test emit_dir with absolute path
+    let abs_dir = raw.replace(
+        "\"name\":\"safe\"",
+        "\"name\":\"safe\",\"emit_dir\":\"/tmp/escape\"",
+    );
+    fs::write(&prompts_path, &abs_dir).unwrap();
+    let out = sandbox.run(&["emit", "safe"]);
+    assert!(!out.status.success());
+
+    // Test emit_as with ..
+    let bad_as = raw.replace(
+        "\"name\":\"safe\"",
+        "\"name\":\"safe\",\"emit_as\":\"../escape.md\"",
+    );
+    fs::write(&prompts_path, &bad_as).unwrap();
+    let out = sandbox.run(&["emit", "safe"]);
+    assert!(!out.status.success());
+
+    // Test emit_as with absolute path
+    let abs_as = raw.replace(
+        "\"name\":\"safe\"",
+        "\"name\":\"safe\",\"emit_as\":\"/tmp/escape.md\"",
+    );
+    fs::write(&prompts_path, &abs_as).unwrap();
+    let out = sandbox.run(&["emit", "safe"]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn init_from_subdirectory_writes_gitattributes_at_root() {
+    let sandbox = Sandbox::new();
+    let sub = sandbox.0.join("nested/dir");
+    fs::create_dir_all(&sub).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_canopy"))
+        .current_dir(&sandbox.0)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(sandbox.0.join(".gitattributes").exists());
+    assert!(!sub.join(".gitattributes").exists());
+}
+
+#[test]
+fn invalid_cli_flags_with_machine_mode_emit_failure_envelope() {
+    let sandbox = Sandbox::new();
+    for flag in ["--robot", "--format=json"] {
+        let out = sandbox.run(&[flag, "--nonexistent-flag"]);
+        assert_eq!(out.status.code(), Some(2));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+            panic!("expected JSON envelope on stdout for {flag}, got `{stdout}`: {e}")
+        });
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error"]["code"], "usage");
+    }
+}
+
+#[test]
+fn concurrent_list_render_and_archived_update_rejection() {
+    let sandbox = Sandbox::new();
+    sandbox.json(&["init"]);
+    sandbox.json(&["create", "p1", "--body", "hello"]);
+
+    let handles: Vec<_> = (0..4)
+        .map(|i| {
+            let dir = sandbox.0.clone();
+            std::thread::spawn(move || {
+                let args = if i % 2 == 0 {
+                    vec!["list"]
+                } else {
+                    vec!["render", "p1"]
+                };
+                let out = Command::new(env!("CARGO_BIN_EXE_canopy"))
+                    .current_dir(&dir)
+                    .args(&args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "concurrent command failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    sandbox.json(&["archive", "p1"]);
+    let update_archived = sandbox.run(&["update", "p1", "--body", "new"]);
+    assert!(!update_archived.status.success());
+}
