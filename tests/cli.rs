@@ -59,7 +59,7 @@ fn init_create_list_show_render_pin_and_rebuild_index() {
     assert!(
         fs::read_to_string(sandbox.0.join(".gitattributes"))
             .unwrap()
-            .contains(".canopy/prompts.jsonl merge=union")
+            .contains(".canopy/prompts.jsonl merge=canopy-jsonl")
     );
 
     sandbox.json(&["create", "base", "--body", "Base"]);
@@ -447,4 +447,84 @@ fn capabilities_json_and_table() {
     );
     let stdout = String::from_utf8_lossy(&table_out.stdout);
     assert!(!stdout.trim().is_empty());
+}
+
+#[test]
+fn completions_raw_script_even_with_json_format() {
+    let sandbox = Sandbox::new();
+    let out = sandbox.run(&["completions", "bash", "--format", "json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.trim_start().starts_with('{'));
+    assert!(stdout.contains("canopy"));
+}
+
+#[test]
+fn status_uninitialized_and_initialized() {
+    let sandbox = Sandbox::new();
+    let uninit = sandbox.json(&["status", "--format", "json"]);
+    assert_eq!(uninit["ok"], true);
+    assert_eq!(uninit["data"]["initialized"], false);
+    assert_eq!(uninit["data"]["prompts"], 0);
+    assert_eq!(uninit["data"]["versions"], 0);
+
+    let init_out = sandbox.json(&["init", "--format", "json"]);
+    assert_eq!(init_out["ok"], true);
+    let init = sandbox.json(&["status", "--format", "json"]);
+    assert_eq!(init["ok"], true);
+    assert_eq!(init["data"]["initialized"], true);
+    assert_eq!(init["data"]["prompts"], 0);
+    assert_eq!(init["data"]["versions"], 0);
+}
+
+#[test]
+fn not_found_exit_code() {
+    let sandbox = Sandbox::new();
+    sandbox.json(&["init", "--format", "json"]);
+    let out = sandbox.run(&["show", "does-not-exist", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(3));
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["error"]["code"], "not_found");
+}
+
+#[test]
+fn merge_driver_clean_and_conflict() {
+    let sandbox = Sandbox::new();
+    let base = sandbox.0.join("base.jsonl");
+    let ours = sandbox.0.join("ours.jsonl");
+    let theirs = sandbox.0.join("theirs.jsonl");
+
+    fs::write(&base, "{\"id\":\"a\",\"v\":1}\n").unwrap();
+    fs::write(&ours, "{\"id\":\"a\",\"v\":1}\n{\"id\":\"b\",\"v\":2}\n").unwrap();
+    fs::write(&theirs, "{\"id\":\"a\",\"v\":1}\n{\"id\":\"c\",\"v\":3}\n").unwrap();
+
+    let clean = sandbox.run(&[
+        "merge-driver",
+        base.to_str().unwrap(),
+        ours.to_str().unwrap(),
+        theirs.to_str().unwrap(),
+    ]);
+    assert!(
+        clean.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let merged = fs::read_to_string(&ours).unwrap();
+    assert!(merged.contains("\"id\":\"b\""));
+    assert!(merged.contains("\"id\":\"c\""));
+
+    fs::write(&ours, "{\"id\":\"a\",\"v\":2}\n").unwrap();
+    fs::write(&theirs, "{\"id\":\"a\",\"v\":3}\n").unwrap();
+    let conflict = sandbox.run(&[
+        "merge-driver",
+        base.to_str().unwrap(),
+        ours.to_str().unwrap(),
+        theirs.to_str().unwrap(),
+    ]);
+    assert!(!conflict.status.success());
 }
