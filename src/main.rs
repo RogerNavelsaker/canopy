@@ -7,7 +7,7 @@ use rhizome::{
     index::{self, Source, SourceRecord},
     jsonl,
     lock::{FileLock, LockMode},
-    output::{Envelope, ExitCode, OutputArgs, OutputMode},
+    output::{emit_failure, Envelope, ErrorCode, ExitCode, OutputArgs, OutputMode},
     ui::{self, DiagnosticLevel, Style},
 };
 use serde::{Deserialize, Serialize};
@@ -120,10 +120,16 @@ enum Command {
         version: u64,
     },
     Doctor,
+    Status,
     Capabilities,
     Completions {
         #[arg(value_enum)]
         shell: CompletionShell,
+    },
+    MergeDriver {
+        base: PathBuf,
+        ours: PathBuf,
+        theirs: PathBuf,
     },
 }
 
@@ -318,16 +324,20 @@ impl Store {
     }
 
     fn lock(&self) -> anyhow::Result<FileLock> {
+        self.lock_with(LockMode::Exclusive)
+    }
+
+    fn lock_with(&self, mode: LockMode) -> anyhow::Result<FileLock> {
         fs::create_dir_all(&self.root)?;
         Ok(FileLock::acquire(
             self.root.join("write.lock"),
-            LockMode::Exclusive,
+            mode,
             Duration::from_secs(5),
         )?)
     }
 
     async fn indexed(&self) -> anyhow::Result<Vec<Prompt>> {
-        let _lock = self.lock()?;
+        let _lock = self.lock_with(LockMode::Shared)?;
         let path = self.prompts_path();
         if !path.exists() {
             bail!("canopy is not initialized; run `canopy init` first");
@@ -343,12 +353,19 @@ impl Store {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let source = self.root.join("index-source.jsonl");
-        jsonl::atomic_write_jsonl(&source, &records)?;
+        let mut buf = Vec::new();
+        for record in &records {
+            serde_json::to_writer(&mut buf, record)?;
+            buf.push(b'\n');
+        }
+        if fs::read(&source).ok().as_deref() != Some(buf.as_slice()) {
+            jsonl::atomic_write(&source, &buf)?;
+        }
         let db_path = self.root.join("index.db");
         let (db, _) = index::rebuild_if_changed_with_schema_version(
             &db_path,
             &[Source {
-                path: source.clone(),
+                path: source,
             }],
             1,
         )
@@ -359,7 +376,6 @@ impl Store {
         while let Some(row) = rows.next().await? {
             prompts.push(serde_json::from_str(&row.get::<String>(0)?)?);
         }
-        let _ = fs::remove_file(source);
         Ok(prompts)
     }
 }
@@ -368,7 +384,7 @@ fn init(store: &Store) -> anyhow::Result<serde_json::Value> {
     fs::create_dir_all(&store.root)?;
     let path = store.prompts_path();
     if path.exists() {
-        bail!(".canopy/ already exists");
+        return Err(CliError::conflict(".canopy/ already exists").into());
     }
     jsonl::atomic_write_jsonl::<Prompt>(&path, &[])?;
     jsonl::atomic_write_jsonl::<Schema>(&store.schemas_path(), &[])?;
@@ -376,7 +392,7 @@ fn init(store: &Store) -> anyhow::Result<serde_json::Value> {
         store.root.join("config.yaml"),
         "project: canopy\nversion: 1\ntargets:\n  default:\n    dir: agents\n    default: true\n",
     )?;
-    fs::write(store.root.join(".gitignore"), "*.lock\n")?;
+    jsonl::atomic_write(&store.root.join(".gitignore"), b"*.lock\n")?;
     let attributes = Path::new(".gitattributes");
     let existing = fs::read_to_string(attributes).unwrap_or_default();
     if !existing.contains(".canopy/prompts.jsonl") {
@@ -384,8 +400,10 @@ fn init(store: &Store) -> anyhow::Result<serde_json::Value> {
         if !next.is_empty() && !next.ends_with('\n') {
             next.push('\n');
         }
-        next.push_str(".canopy/prompts.jsonl merge=union\n.canopy/schemas.jsonl merge=union\n");
-        fs::write(attributes, next)?;
+        next.push_str(
+            ".canopy/prompts.jsonl merge=canopy-jsonl\n.canopy/schemas.jsonl merge=canopy-jsonl\n",
+        );
+        jsonl::atomic_write(attributes, next.as_bytes())?;
     }
     Ok(
         serde_json::json!({"directory": ".canopy", "prompts": ".canopy/prompts.jsonl", "schemas": ".canopy/schemas.jsonl"}),
@@ -851,7 +869,7 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
             Ok(serde_json::json!({"prompts": names.len(), "versions": prompts.len()}))
         }
         Command::Doctor => {
-            let source = store.prompts_path();
+            let source = store.root.join("index-source.jsonl");
             let report = doctor::doctor(
                 &store.root,
                 store.root.join("write.lock"),
@@ -867,13 +885,24 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
                 "schema_version": report.schema_version,
             }))
         }
-        Command::Capabilities => unreachable!("handled in main"),
-        Command::Completions { shell } => {
-            let mut command = Cli::command();
-            let mut output = Vec::new();
-            rhizome::completions::generate_completions(&mut command, shell, &mut output);
-            Ok(serde_json::Value::String(String::from_utf8(output)?))
+        Command::Status => {
+            let initialized = store.prompts_path().exists();
+            let (prompts, versions) = if initialized {
+                let all = store.indexed().await?;
+                let names: std::collections::HashSet<_> = all.iter().map(|p| &p.name).collect();
+                (names.len(), all.len())
+            } else {
+                (0, 0)
+            };
+            Ok(serde_json::json!({
+                "initialized": initialized,
+                "prompts": prompts,
+                "versions": versions,
+            }))
         }
+        Command::Capabilities => unreachable!("handled in main"),
+        Command::Completions { .. } => unreachable!("handled in main"),
+        Command::MergeDriver { .. } => unreachable!("handled in main"),
     }
 }
 
@@ -891,7 +920,7 @@ fn select_prompt<'a>(prompts: &'a [Prompt], name: &str) -> anyhow::Result<&'a Pr
         .iter()
         .filter(|prompt| prompt.name == base && requested.is_none_or(|v| prompt.version == v))
         .max_by_key(|prompt| prompt.version)
-        .with_context(|| format!("prompt `{name}` not found"))
+        .ok_or_else(|| CliError::not_found(format!("prompt `{name}` not found")).into())
 }
 
 fn latest_prompt<'a>(prompts: &'a [Prompt], name: &str) -> anyhow::Result<&'a Prompt> {
@@ -1199,11 +1228,10 @@ fn estimate(text: &str) -> usize {
 
 fn enforce_budget(text: &str, max: Option<usize>) -> anyhow::Result<()> {
     let tokens = estimate(text);
-    if max.is_some_and(|limit| tokens > limit) {
-        bail!(
-            "estimated token count {tokens} exceeds --max-tokens {}",
-            max.unwrap()
-        );
+    if let Some(limit) = max
+        && tokens > limit
+    {
+        bail!("estimated token count {tokens} exceeds --max-tokens {limit}");
     }
     Ok(())
 }
@@ -1306,6 +1334,39 @@ async fn audit(
     )
 }
 
+#[derive(Debug)]
+struct CliError {
+    code: ErrorCode,
+    exit_code: ExitCode,
+    message: String,
+}
+
+impl CliError {
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::NotFound,
+            exit_code: ExitCode::NotFound,
+            message: message.into(),
+        }
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::Conflict,
+            exit_code: ExitCode::Conflict,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliError {}
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let matches = Cli::command()
@@ -1332,6 +1393,51 @@ async fn main() -> std::process::ExitCode {
             }
         }
         return std::process::ExitCode::from(ExitCode::Success as u8);
+    }
+    if let Command::Completions { shell } = cli.command {
+        if !quiet {
+            let mut command = Cli::command();
+            let mut output = Vec::new();
+            rhizome::completions::generate_completions(&mut command, shell, &mut output);
+            print!("{}", String::from_utf8_lossy(&output));
+        }
+        return std::process::ExitCode::from(ExitCode::Success as u8);
+    }
+    if let Command::MergeDriver { base, ours, theirs } = &cli.command {
+        let base_s = match fs::read_to_string(base) {
+            Ok(s) => s,
+            Err(error) => {
+                eprintln!("Error reading {}: {error}", base.display());
+                return std::process::ExitCode::from(ExitCode::General as u8);
+            }
+        };
+        let ours_s = match fs::read_to_string(ours) {
+            Ok(s) => s,
+            Err(error) => {
+                eprintln!("Error reading {}: {error}", ours.display());
+                return std::process::ExitCode::from(ExitCode::General as u8);
+            }
+        };
+        let theirs_s = match fs::read_to_string(theirs) {
+            Ok(s) => s,
+            Err(error) => {
+                eprintln!("Error reading {}: {error}", theirs.display());
+                return std::process::ExitCode::from(ExitCode::General as u8);
+            }
+        };
+        return match rhizome::merge::merge_jsonl_3way(&base_s, &ours_s, &theirs_s) {
+            Ok(merged) => {
+                if let Err(error) = jsonl::atomic_write(ours, merged.as_bytes()) {
+                    eprintln!("Error: {error:#}");
+                    return std::process::ExitCode::from(ExitCode::General as u8);
+                }
+                std::process::ExitCode::from(ExitCode::Success as u8)
+            }
+            Err(error) => {
+                eprintln!("Merge conflict: {error}");
+                std::process::ExitCode::from(ExitCode::Conflict as u8)
+            }
+        };
     }
     let result = async {
         let store = Store::new()?;
@@ -1394,6 +1500,10 @@ async fn main() -> std::process::ExitCode {
             std::process::ExitCode::from(ExitCode::Success as u8)
         }
         Err(error) => {
+            let (error_code, exit_code) = error
+                .downcast_ref::<CliError>()
+                .map(|e| (e.code, e.exit_code))
+                .unwrap_or((ErrorCode::General, ExitCode::General));
             if mode == OutputMode::Table {
                 eprintln!(
                     "{}",
@@ -1404,14 +1514,9 @@ async fn main() -> std::process::ExitCode {
                     )
                 );
             } else {
-                println!(
-                    "{}",
-                    Envelope::<serde_json::Value>::failure("error", format!("{error:#}"))
-                        .serialize(mode)
-                        .unwrap()
-                );
+                let _ = emit_failure(mode, error_code, &format!("{error:#}"), quiet);
             }
-            std::process::ExitCode::from(ExitCode::General as u8)
+            std::process::ExitCode::from(exit_code as u8)
         }
     }
 }
