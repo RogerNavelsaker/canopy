@@ -103,6 +103,10 @@ enum Command {
         command: SchemaCommand,
     },
     Stats,
+    Sync {
+        #[arg(long)]
+        status: bool,
+    },
     Show {
         name: String,
     },
@@ -379,6 +383,71 @@ impl Store {
         }
         Ok(prompts)
     }
+}
+
+fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
+    let repo = store.root.parent().unwrap_or_else(|| Path::new("."));
+    let output = |args: &[&str]| -> anyhow::Result<std::process::Output> {
+        Ok(std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()?)
+    };
+    let status = output(&["status", "--porcelain", "--", ".canopy/"])?;
+    if !status.status.success() {
+        bail!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&status.stderr).trim()
+        );
+    }
+    let changed: Vec<String> = String::from_utf8_lossy(&status.stdout)
+        .lines()
+        .filter_map(|line| line.get(3..).map(str::trim).map(str::to_owned))
+        .filter(|path| !path.is_empty())
+        .collect();
+    if status_only {
+        return Ok(serde_json::json!({"uncommitted": !changed.is_empty(), "files": changed}));
+    }
+    if changed.is_empty() {
+        return Ok(serde_json::json!({"committed": false, "message": "Nothing to commit"}));
+    }
+    let staged = output(&["diff", "--cached", "--name-only"])?;
+    if !staged.status.success() {
+        bail!(
+            "git diff --cached failed: {}",
+            String::from_utf8_lossy(&staged.stderr).trim()
+        );
+    }
+    let staged_paths = String::from_utf8_lossy(&staged.stdout);
+    let unrelated: Vec<_> = staged_paths
+        .lines()
+        .filter(|path| !path.starts_with(".canopy/"))
+        .collect();
+    if !unrelated.is_empty() {
+        bail!(
+            "refusing to commit unrelated staged paths: {}",
+            unrelated.join(", ")
+        );
+    }
+    let add = output(&["add", "--", ".canopy/"])?;
+    if !add.status.success() {
+        bail!(
+            "git add failed: {}",
+            String::from_utf8_lossy(&add.stderr).trim()
+        );
+    }
+    let msg = format!("canopy: sync {}", chrono::Utc::now().format("%Y-%m-%d"));
+    let commit = std::process::Command::new("git")
+        .args(["commit", "-m", &msg])
+        .current_dir(repo)
+        .output()?;
+    if !commit.status.success() {
+        bail!(
+            "git commit failed: {}",
+            String::from_utf8_lossy(&commit.stderr).trim()
+        );
+    }
+    Ok(serde_json::json!({"committed": true, "files": changed, "message": msg}))
 }
 
 fn init(store: &Store) -> anyhow::Result<serde_json::Value> {
@@ -1045,6 +1114,7 @@ async fn run(command: Command, store: &Store) -> anyhow::Result<serde_json::Valu
             let names: std::collections::HashSet<_> = prompts.iter().map(|p| &p.name).collect();
             Ok(serde_json::json!({"prompts": names.len(), "versions": prompts.len()}))
         }
+        Command::Sync { status } => sync(store, status),
         Command::Doctor => {
             let source = store.root.join("index-source.jsonl");
             let report = doctor::doctor(
