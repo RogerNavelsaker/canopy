@@ -882,3 +882,128 @@ fn sync_status_and_commit_are_scoped_to_canopy() {
         assert_eq!(String::from_utf8_lossy(&staged.stdout).trim(), "other.txt");
     }
 }
+
+#[test]
+fn sync_ignores_runtime_files_without_ignore_rules() {
+    let sandbox = Sandbox::new();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&sandbox.0)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Canopy Tests"]);
+    git(&["config", "user.email", "canopy@example.invalid"]);
+    let canopy = sandbox.0.join(".canopy");
+    fs::create_dir_all(&canopy).unwrap();
+    fs::write(canopy.join("prompts.jsonl"), "{}\n").unwrap();
+    fs::write(canopy.join("schemas.jsonl"), "").unwrap();
+    fs::write(canopy.join("config.yaml"), "project: canopy\n").unwrap();
+    git(&[
+        "add",
+        ".canopy/prompts.jsonl",
+        ".canopy/schemas.jsonl",
+        ".canopy/config.yaml",
+    ]);
+    git(&["commit", "-qm", "initial"]);
+
+    for (name, contents) in [
+        ("index-source.jsonl", "scratch index source\n"),
+        ("index.db", "scratch database\n"),
+        ("index.db-wal", "scratch wal\n"),
+        ("index.db-shm", "scratch shm\n"),
+        ("write.lock", "runtime lock\n"),
+        ("temporary.tmp", "temporary\n"),
+    ] {
+        fs::write(canopy.join(name), contents).unwrap();
+    }
+    git(&["add", ".canopy/index.db"]);
+    let index = sandbox.0.join(".git/index");
+    let staged_index = fs::read(&index).unwrap();
+    let status = sandbox.json(&["sync", "--status"]);
+    assert_eq!(status["data"]["uncommitted"], false);
+    assert_eq!(status["data"]["files"].as_array().unwrap().len(), 0);
+    assert_eq!(fs::read(&index).unwrap(), staged_index);
+    let no_op = sandbox.json(&["sync"]);
+    assert_eq!(no_op["data"]["committed"], false);
+    assert_eq!(fs::read(&index).unwrap(), staged_index);
+
+    fs::write(canopy.join("prompts.jsonl"), "{\"blocked\":true}\n").unwrap();
+    let refused = sandbox.run(&["sync"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("unrelated staged paths"));
+    assert_eq!(fs::read(&index).unwrap(), staged_index);
+    git(&["reset", ".canopy/index.db"]);
+    fs::write(canopy.join("prompts.jsonl"), "{\"new\":true}\n").unwrap();
+    let committed = sandbox.json(&["sync"]);
+    assert_eq!(committed["data"]["committed"], true);
+    let names = Command::new("git")
+        .args(["show", "--pretty=format:", "--name-only", "HEAD"])
+        .current_dir(&sandbox.0)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&names.stdout).trim(),
+        ".canopy/prompts.jsonl"
+    );
+    for name in [
+        "index-source.jsonl",
+        "index.db",
+        "index.db-wal",
+        "index.db-shm",
+        "write.lock",
+        "temporary.tmp",
+    ] {
+        assert!(canopy.join(name).exists(), "{name} was changed or removed");
+    }
+}
+
+#[test]
+fn sync_refuses_a_tracked_runtime_lock_without_changing_it() {
+    let sandbox = Sandbox::new();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&sandbox.0)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Canopy Tests"]);
+    git(&["config", "user.email", "canopy@example.invalid"]);
+    let canopy = sandbox.0.join(".canopy");
+    fs::create_dir_all(&canopy).unwrap();
+    fs::write(canopy.join("prompts.jsonl"), "{}\n").unwrap();
+    fs::write(
+        canopy.join("write.lock"),
+        "preserve this tracked runtime file\n",
+    )
+    .unwrap();
+    git(&["add", ".canopy/prompts.jsonl", ".canopy/write.lock"]);
+    git(&["commit", "-qm", "initial"]);
+    fs::write(canopy.join("prompts.jsonl"), "{\"changed\":true}\n").unwrap();
+
+    let refused = sandbox.run(&["sync"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("write.lock is tracked"));
+    assert_eq!(
+        fs::read_to_string(canopy.join("write.lock")).unwrap(),
+        "preserve this tracked runtime file\n"
+    );
+    assert_eq!(
+        fs::read_to_string(canopy.join("prompts.jsonl")).unwrap(),
+        "{\"changed\":true}\n"
+    );
+}
