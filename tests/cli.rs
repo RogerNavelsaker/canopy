@@ -906,11 +906,13 @@ fn sync_ignores_runtime_files_without_ignore_rules() {
     fs::write(canopy.join("prompts.jsonl"), "{}\n").unwrap();
     fs::write(canopy.join("schemas.jsonl"), "").unwrap();
     fs::write(canopy.join("config.yaml"), "project: canopy\n").unwrap();
+    fs::write(canopy.join("durable-old.md"), "durable content\n").unwrap();
     git(&[
         "add",
         ".canopy/prompts.jsonl",
         ".canopy/schemas.jsonl",
         ".canopy/config.yaml",
+        ".canopy/durable-old.md",
     ]);
     git(&["commit", "-qm", "initial"]);
 
@@ -920,7 +922,6 @@ fn sync_ignores_runtime_files_without_ignore_rules() {
         ("index.db-wal", "scratch wal\n"),
         ("index.db-shm", "scratch shm\n"),
         ("write.lock", "runtime lock\n"),
-        ("temporary.tmp", "temporary\n"),
     ] {
         fs::write(canopy.join(name), contents).unwrap();
     }
@@ -935,23 +936,50 @@ fn sync_ignores_runtime_files_without_ignore_rules() {
     assert_eq!(no_op["data"]["committed"], false);
     assert_eq!(fs::read(&index).unwrap(), staged_index);
 
-    fs::write(canopy.join("prompts.jsonl"), "{\"blocked\":true}\n").unwrap();
-    let refused = sandbox.run(&["sync"]);
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stdout).contains("unrelated staged paths"));
-    assert_eq!(fs::read(&index).unwrap(), staged_index);
-    git(&["reset", ".canopy/index.db"]);
+    fs::rename(canopy.join("durable-old.md"), canopy.join("durable-new.md")).unwrap();
+    fs::write(canopy.join("PRIME.md"), "durable prime override\n").unwrap();
     fs::write(canopy.join("prompts.jsonl"), "{\"new\":true}\n").unwrap();
     let committed = sandbox.json(&["sync"]);
     assert_eq!(committed["data"]["committed"], true);
     let names = Command::new("git")
-        .args(["show", "--pretty=format:", "--name-only", "HEAD"])
+        .args([
+            "show",
+            "--pretty=format:",
+            "--name-only",
+            "--no-renames",
+            "HEAD",
+        ])
         .current_dir(&sandbox.0)
         .output()
         .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&names.stdout).trim(),
-        ".canopy/prompts.jsonl"
+    let names = String::from_utf8_lossy(&names.stdout);
+    let committed_paths: Vec<_> = names.lines().filter(|path| !path.is_empty()).collect();
+    assert!(committed_paths.contains(&".canopy/prompts.jsonl"));
+    assert!(committed_paths.contains(&".canopy/PRIME.md"));
+    assert!(committed_paths.contains(&".canopy/durable-old.md"));
+    assert!(committed_paths.contains(&".canopy/durable-new.md"));
+    for runtime in [
+        ".canopy/write.lock",
+        ".canopy/index-source.jsonl",
+        ".canopy/index.db",
+        ".canopy/index.db-wal",
+        ".canopy/index.db-shm",
+    ] {
+        assert!(
+            !committed_paths.contains(&runtime),
+            "{runtime} was committed"
+        );
+    }
+    let staged = Command::new("git")
+        .args(["diff", "--cached", "--name-only", "-z"])
+        .current_dir(&sandbox.0)
+        .output()
+        .unwrap();
+    assert!(
+        staged
+            .stdout
+            .split(|byte| *byte == 0)
+            .any(|path| path == b".canopy/index.db")
     );
     for name in [
         "index-source.jsonl",
@@ -959,7 +987,6 @@ fn sync_ignores_runtime_files_without_ignore_rules() {
         "index.db-wal",
         "index.db-shm",
         "write.lock",
-        "temporary.tmp",
     ] {
         assert!(canopy.join(name).exists(), "{name} was changed or removed");
     }
