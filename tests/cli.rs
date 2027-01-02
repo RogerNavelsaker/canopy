@@ -771,3 +771,51 @@ fn merge_driver_accepts_optional_fourth_path_arg() {
     let merged = fs::read_to_string(&ours).unwrap();
     assert!(merged.contains("\"v\":2"));
 }
+
+#[test]
+fn sync_status_and_commit_are_scoped_to_canopy() {
+    let sandbox = Sandbox::new();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&sandbox.0)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Canopy Tests"]);
+    git(&["config", "user.email", "canopy@example.invalid"]);
+    fs::create_dir_all(sandbox.0.join(".canopy")).unwrap();
+    fs::write(sandbox.0.join(".canopy/prompts.jsonl"), "{}\n").unwrap();
+    git(&["add", ".canopy"]);
+    git(&["commit", "-qm", "initial"]);
+
+    let clean = sandbox.json(&["sync", "--status"]);
+    assert_eq!(clean["data"]["uncommitted"], false);
+    fs::write(sandbox.0.join(".canopy/prompts.jsonl"), "{\"a\":1}\n").unwrap();
+    fs::write(sandbox.0.join("other.txt"), "keep staged\n").unwrap();
+    git(&["add", "other.txt"]);
+    let dirty = sandbox.json(&["sync", "--status"]);
+    assert_eq!(dirty["data"]["uncommitted"], true);
+    let refused = sandbox.run(&["sync"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("unrelated staged paths"));
+    git(&["reset", "other.txt"]);
+    let committed = sandbox.json(&["sync"]);
+    assert_eq!(committed["data"]["committed"], true);
+    let names = Command::new("git")
+        .args(["show", "--pretty=format:", "--name-only", "HEAD"])
+        .current_dir(&sandbox.0)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&names.stdout).trim(),
+        ".canopy/prompts.jsonl"
+    );
+    assert!(sandbox.run(&["sync"]).status.success());
+}
