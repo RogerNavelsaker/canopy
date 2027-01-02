@@ -385,8 +385,25 @@ impl Store {
     }
 }
 
+const SYNC_PATHS: &[&str] = &[
+    ".canopy/prompts.jsonl",
+    ".canopy/schemas.jsonl",
+    ".canopy/config.yaml",
+    ".canopy/.gitignore",
+];
+
 fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
     let repo = store.root.parent().unwrap_or_else(|| Path::new("."));
+    if !status_only {
+        let lock_is_tracked = std::process::Command::new("git")
+            .args(["ls-files", "--error-unmatch", "--", ".canopy/write.lock"])
+            .current_dir(repo)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .output()?;
+        if lock_is_tracked.status.success() {
+            bail!("refusing sync because .canopy/write.lock is tracked or staged");
+        }
+    }
     let _lock = if status_only {
         None
     } else {
@@ -399,7 +416,9 @@ fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
             .env("GIT_OPTIONAL_LOCKS", "0")
             .output()?)
     };
-    let status = output(&["status", "--porcelain", "--", ".canopy/"])?;
+    let mut status_args = vec!["status", "--porcelain", "--"];
+    status_args.extend_from_slice(SYNC_PATHS);
+    let status = output(&status_args)?;
     if !status.status.success() {
         bail!(
             "git status failed: {}",
@@ -427,7 +446,7 @@ fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
     let staged_paths = String::from_utf8_lossy(&staged.stdout);
     let unrelated: Vec<_> = staged_paths
         .lines()
-        .filter(|path| !path.starts_with(".canopy/"))
+        .filter(|path| !SYNC_PATHS.contains(path))
         .collect();
     if !unrelated.is_empty() {
         bail!(
@@ -435,7 +454,9 @@ fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
             unrelated.join(", ")
         );
     }
-    let add = output(&["add", "--", ".canopy/"])?;
+    let mut add_args = vec!["add", "--"];
+    add_args.extend(changed.iter().map(String::as_str));
+    let add = output(&add_args)?;
     if !add.status.success() {
         bail!(
             "git add failed: {}",
@@ -443,8 +464,10 @@ fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
         );
     }
     let msg = format!("canopy: sync {}", chrono::Utc::now().format("%Y-%m-%d"));
+    let mut commit_args = vec!["commit", "-m", &msg, "--"];
+    commit_args.extend(changed.iter().map(String::as_str));
     let commit = std::process::Command::new("git")
-        .args(["commit", "-m", &msg, "--", ".canopy/"])
+        .args(&commit_args)
         .current_dir(repo)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .output()?;
