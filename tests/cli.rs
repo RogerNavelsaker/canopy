@@ -791,17 +791,23 @@ fn sync_status_and_commit_are_scoped_to_canopy() {
     git(&["config", "user.name", "Canopy Tests"]);
     git(&["config", "user.email", "canopy@example.invalid"]);
     fs::create_dir_all(sandbox.0.join(".canopy")).unwrap();
+    fs::write(sandbox.0.join(".canopy/.gitignore"), "*.lock\n").unwrap();
     fs::write(sandbox.0.join(".canopy/prompts.jsonl"), "{}\n").unwrap();
     git(&["add", ".canopy"]);
     git(&["commit", "-qm", "initial"]);
 
+    let index = sandbox.0.join(".git/index");
+    let clean_index = fs::read(&index).unwrap();
     let clean = sandbox.json(&["sync", "--status"]);
     assert_eq!(clean["data"]["uncommitted"], false);
+    assert_eq!(fs::read(&index).unwrap(), clean_index);
     fs::write(sandbox.0.join(".canopy/prompts.jsonl"), "{\"a\":1}\n").unwrap();
     fs::write(sandbox.0.join("other.txt"), "keep staged\n").unwrap();
     git(&["add", "other.txt"]);
+    let dirty_index = fs::read(&index).unwrap();
     let dirty = sandbox.json(&["sync", "--status"]);
     assert_eq!(dirty["data"]["uncommitted"], true);
+    assert_eq!(fs::read(&index).unwrap(), dirty_index);
     let refused = sandbox.run(&["sync"]);
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stdout).contains("unrelated staged paths"));
@@ -818,4 +824,61 @@ fn sync_status_and_commit_are_scoped_to_canopy() {
         ".canopy/prompts.jsonl"
     );
     assert!(sandbox.run(&["sync"]).status.success());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::write(sandbox.0.join(".canopy/prompts.jsonl"), "{\"b\":2}\n").unwrap();
+        let shim = sandbox.0.join("git-shim");
+        fs::create_dir_all(&shim).unwrap();
+        let real_git = Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let real_git = String::from_utf8(real_git.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let wrapper = shim.join("git");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = commit ]; then\n  {real_git} add other.txt\nfi\nexec {real_git} \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&wrapper).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&wrapper, permissions).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_canopy"))
+            .args(["sync"])
+            .current_dir(&sandbox.0)
+            .env(
+                "PATH",
+                format!("{}:{}", shim.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let names = Command::new("git")
+            .args(["show", "--pretty=format:", "--name-only", "HEAD"])
+            .current_dir(&sandbox.0)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&names.stdout).trim(),
+            ".canopy/prompts.jsonl"
+        );
+        let staged = Command::new("git")
+            .args(["diff", "--cached", "--name-only"])
+            .current_dir(&sandbox.0)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&staged.stdout).trim(), "other.txt");
+    }
 }
