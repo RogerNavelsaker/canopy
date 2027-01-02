@@ -907,12 +907,14 @@ fn sync_ignores_runtime_files_without_ignore_rules() {
     fs::write(canopy.join("schemas.jsonl"), "").unwrap();
     fs::write(canopy.join("config.yaml"), "project: canopy\n").unwrap();
     fs::write(canopy.join("durable-old.md"), "durable content\n").unwrap();
+    fs::write(canopy.join(".gitignore"), "*.lock\n").unwrap();
     git(&[
         "add",
         ".canopy/prompts.jsonl",
         ".canopy/schemas.jsonl",
         ".canopy/config.yaml",
         ".canopy/durable-old.md",
+        ".canopy/.gitignore",
     ]);
     git(&["commit", "-qm", "initial"]);
 
@@ -939,6 +941,7 @@ fn sync_ignores_runtime_files_without_ignore_rules() {
     fs::rename(canopy.join("durable-old.md"), canopy.join("durable-new.md")).unwrap();
     fs::write(canopy.join("PRIME.md"), "durable prime override\n").unwrap();
     fs::write(canopy.join("prompts.jsonl"), "{\"new\":true}\n").unwrap();
+    fs::write(canopy.join("ignored.lock"), "ignored runtime lock\n").unwrap();
     let committed = sandbox.json(&["sync"]);
     assert_eq!(committed["data"]["committed"], true);
     let names = Command::new("git")
@@ -958,6 +961,7 @@ fn sync_ignores_runtime_files_without_ignore_rules() {
     assert!(committed_paths.contains(&".canopy/PRIME.md"));
     assert!(committed_paths.contains(&".canopy/durable-old.md"));
     assert!(committed_paths.contains(&".canopy/durable-new.md"));
+    assert!(!committed_paths.contains(&".canopy/ignored.lock"));
     for runtime in [
         ".canopy/write.lock",
         ".canopy/index-source.jsonl",
@@ -990,6 +994,13 @@ fn sync_ignores_runtime_files_without_ignore_rules() {
     ] {
         assert!(canopy.join(name).exists(), "{name} was changed or removed");
     }
+    let remaining = Command::new("git")
+        .args(["status", "--porcelain", "-z", "--untracked-files=all"])
+        .current_dir(&sandbox.0)
+        .output()
+        .unwrap();
+    assert!(remaining.status.success());
+    assert!(!remaining.stdout.windows(b"ignored.lock".len()).any(|w| w == b"ignored.lock"));
 }
 
 #[test]
