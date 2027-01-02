@@ -386,10 +386,10 @@ impl Store {
 }
 
 const SYNC_PATHS: &[&str] = &[
-    ".canopy/prompts.jsonl",
-    ".canopy/schemas.jsonl",
-    ".canopy/config.yaml",
-    ".canopy/.gitignore",
+    ".canopy/",
+    ":(exclude).canopy/write.lock",
+    ":(exclude).canopy/index.db*",
+    ":(exclude).canopy/index-source.jsonl",
 ];
 
 fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
@@ -416,7 +416,7 @@ fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
             .env("GIT_OPTIONAL_LOCKS", "0")
             .output()?)
     };
-    let mut status_args = vec!["status", "--porcelain", "--"];
+    let mut status_args = vec!["status", "--porcelain", "-z", "--no-renames", "--"];
     status_args.extend_from_slice(SYNC_PATHS);
     let status = output(&status_args)?;
     if !status.status.success() {
@@ -425,9 +425,11 @@ fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
             String::from_utf8_lossy(&status.stderr).trim()
         );
     }
-    let changed: Vec<String> = String::from_utf8_lossy(&status.stdout)
-        .lines()
-        .filter_map(|line| line.get(3..).map(str::trim).map(str::to_owned))
+    let changed: Vec<String> = status
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| entry.len() >= 4)
+        .map(|entry| String::from_utf8_lossy(&entry[3..]).into_owned())
         .filter(|path| !path.is_empty())
         .collect();
     if status_only {
@@ -436,17 +438,20 @@ fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
     if changed.is_empty() {
         return Ok(serde_json::json!({"committed": false, "message": "Nothing to commit"}));
     }
-    let staged = output(&["diff", "--cached", "--name-only"])?;
+    let staged = output(&["diff", "--cached", "--name-only", "-z"])?;
     if !staged.status.success() {
         bail!(
             "git diff --cached failed: {}",
             String::from_utf8_lossy(&staged.stderr).trim()
         );
     }
-    let staged_paths = String::from_utf8_lossy(&staged.stdout);
-    let unrelated: Vec<_> = staged_paths
-        .lines()
-        .filter(|path| !SYNC_PATHS.contains(path))
+    let unrelated: Vec<_> = staged
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(String::from_utf8_lossy)
+        .map(|path| path.into_owned())
+        .filter(|path| !path.starts_with(".canopy/"))
         .collect();
     if !unrelated.is_empty() {
         bail!(
@@ -454,8 +459,9 @@ fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
             unrelated.join(", ")
         );
     }
-    let mut add_args = vec!["add", "--"];
-    add_args.extend(changed.iter().map(String::as_str));
+    let mut add_args = vec!["add", "--force", "--"];
+    add_args.extend_from_slice(SYNC_PATHS);
+    // The sync lock matches init's *.lock ignore rule; fixed exclusions keep it out.
     let add = output(&add_args)?;
     if !add.status.success() {
         bail!(
@@ -465,7 +471,7 @@ fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
     }
     let msg = format!("canopy: sync {}", chrono::Utc::now().format("%Y-%m-%d"));
     let mut commit_args = vec!["commit", "-m", &msg, "--"];
-    commit_args.extend(changed.iter().map(String::as_str));
+    commit_args.extend_from_slice(SYNC_PATHS);
     let commit = std::process::Command::new("git")
         .args(&commit_args)
         .current_dir(repo)
