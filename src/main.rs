@@ -387,10 +387,16 @@ impl Store {
 
 fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
     let repo = store.root.parent().unwrap_or_else(|| Path::new("."));
+    let _lock = if status_only {
+        None
+    } else {
+        Some(store.lock()?)
+    };
     let output = |args: &[&str]| -> anyhow::Result<std::process::Output> {
         Ok(std::process::Command::new("git")
             .args(args)
             .current_dir(repo)
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .output()?)
     };
     let status = output(&["status", "--porcelain", "--", ".canopy/"])?;
@@ -438,8 +444,9 @@ fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
     }
     let msg = format!("canopy: sync {}", chrono::Utc::now().format("%Y-%m-%d"));
     let commit = std::process::Command::new("git")
-        .args(["commit", "-m", &msg])
+        .args(["commit", "-m", &msg, "--", ".canopy/"])
         .current_dir(repo)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .output()?;
     if !commit.status.success() {
         bail!(
