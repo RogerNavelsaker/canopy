@@ -416,7 +416,14 @@ fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
             .env("GIT_OPTIONAL_LOCKS", "0")
             .output()?)
     };
-    let mut status_args = vec!["status", "--porcelain", "-z", "--no-renames", "--"];
+    let mut status_args = vec![
+        "status",
+        "--porcelain",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--",
+    ];
     status_args.extend_from_slice(SYNC_PATHS);
     let status = output(&status_args)?;
     if !status.status.success() {
@@ -425,12 +432,16 @@ fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
             String::from_utf8_lossy(&status.stderr).trim()
         );
     }
-    let changed: Vec<String> = status
+    let changed_bytes: Vec<Vec<u8>> = status
         .stdout
         .split(|byte| *byte == 0)
         .filter(|entry| entry.len() >= 4)
-        .map(|entry| String::from_utf8_lossy(&entry[3..]).into_owned())
+        .map(|entry| entry[3..].to_vec())
         .filter(|path| !path.is_empty())
+        .collect();
+    let changed: Vec<String> = changed_bytes
+        .iter()
+        .map(|path| String::from_utf8_lossy(path).into_owned())
         .collect();
     if status_only {
         return Ok(serde_json::json!({"uncommitted": !changed.is_empty(), "files": changed}));
@@ -459,10 +470,22 @@ fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
             unrelated.join(", ")
         );
     }
-    let mut add_args = vec!["add", "--force", "--"];
-    add_args.extend_from_slice(SYNC_PATHS);
-    // The sync lock matches init's *.lock ignore rule; fixed exclusions keep it out.
-    let add = output(&add_args)?;
+    // Stage only paths reported by Git; ignored untracked runtime files never enter this list.
+    let add = {
+        use std::os::unix::ffi::OsStringExt;
+        let mut command = std::process::Command::new("git");
+        command
+            .arg("add")
+            .arg("--")
+            .current_dir(repo)
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        for path in &changed_bytes {
+            let mut literal = b":(literal)".to_vec();
+            literal.extend_from_slice(path);
+            command.arg(std::ffi::OsString::from_vec(literal));
+        }
+        command.output()?
+    };
     if !add.status.success() {
         bail!(
             "git add failed: {}",
@@ -470,13 +493,23 @@ fn sync(store: &Store, status_only: bool) -> anyhow::Result<serde_json::Value> {
         );
     }
     let msg = format!("canopy: sync {}", chrono::Utc::now().format("%Y-%m-%d"));
-    let mut commit_args = vec!["commit", "-m", &msg, "--"];
-    commit_args.extend_from_slice(SYNC_PATHS);
-    let commit = std::process::Command::new("git")
-        .args(&commit_args)
-        .current_dir(repo)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()?;
+    let commit = {
+        use std::os::unix::ffi::OsStringExt;
+        let mut command = std::process::Command::new("git");
+        command
+            .arg("commit")
+            .arg("-m")
+            .arg(&msg)
+            .arg("--")
+            .current_dir(repo)
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        for path in &changed_bytes {
+            let mut literal = b":(literal)".to_vec();
+            literal.extend_from_slice(path);
+            command.arg(std::ffi::OsString::from_vec(literal));
+        }
+        command.output()?
+    };
     if !commit.status.success() {
         bail!(
             "git commit failed: {}",
